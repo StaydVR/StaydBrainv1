@@ -12,3 +12,5 @@ build/
 .obsidian/*
 !.obsidian/app.json
 demo-output/
+
+/target/

@@ -1,0 +1,9 @@
+# StaydBrain configuration
+version = 1
+max_ingest_bytes = 1048576
+stale_after_days = 90
+max_archive_files = 256
+max_archive_bytes = 8388608
+allowlisted_roots = []
+nightly_time = "04:00"
+nightly_timezone = "America/New_York"

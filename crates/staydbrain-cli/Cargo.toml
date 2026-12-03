@@ -1,0 +1,18 @@
+[package]
+name = "staydbrain-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde_json.workspace = true
+staydbrain-core = { path = "../staydbrain-core" }
+
+[[bin]]
+name = "staydbrain"
+path = "src/main.rs"
+
+[[bin]]
+name = "agent-brain"
+path = "src/alias.rs"
