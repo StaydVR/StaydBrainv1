@@ -44,7 +44,7 @@ jobs:
           docker run --rm --network none --read-only --cap-drop ALL --user 65534:65534 \
             --security-opt no-new-privileges \
             --mount "type=bind,source=$PWD,target=/work,readonly" \
-            --tmpfs /opt/data:rw,nosuid,nodev,mode=1777 \
+            --tmpfs /opt/data:rw,nosuid,nodev,exec,mode=1777 \
             --workdir /work --env TMPDIR=/opt/data --env PYTHONDONTWRITEBYTECODE=1 \
             --env PYTHONPATH=/work/src:/work/tests \
             --env STAYDBRAIN_TEST_BINARY=/work/build/rust/x86_64-unknown-linux-musl/release/staydbrain \

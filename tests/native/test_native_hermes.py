@@ -48,6 +48,7 @@ class NativeHermes(unittest.TestCase):
 
     def test_approved_capture_and_rollback(self):
         self.fixture.remember_fixture()
+        self.plugin.plugin.get_brain()._verify()
         recall = self.plugin.tools.agent_brain_recall
         query = "What do we know about the synthetic launch cadence?"
         block = self.plugin.plugin.pre_llm_call(user_message=query)
