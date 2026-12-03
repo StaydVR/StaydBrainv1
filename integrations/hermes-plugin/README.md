@@ -107,3 +107,20 @@ HERMES_HOME="$PROFILE_HOME" python3.11 scripts/install_hermes_plugin.py --uninst
 ```
 
 Disabling or uninstalling removes plugin behavior only. It does not change canonical `brain/` Markdown, the disposable index, Hermes config, native Hermes memory, or plugin data.
+
+### Native backend
+
+Build with `cargo build --release --locked` and keep the executable in a trusted
+directory. In the existing `agent_brain` configuration, set `backend` to `rust`,
+`rust_executable` to the absolute, resolved executable path, and `rust_sha256`
+to the lowercase SHA-256 digest obtained from your trusted build. Reinstall
+the plugin to copy the subprocess client into Hermes.
+
+The plugin checks the pin before each invocation. Requests use a bounded
+stdin JSON line, with a read-only session for recall and a separate write
+session for approved captures. Approved captures retain direct-user provenance
+and pending-review status.
+
+Set `backend` to `python` to roll back against the same repository. A failed
+native invocation leaves automatic recall empty and explicit tools return a
+structured error.

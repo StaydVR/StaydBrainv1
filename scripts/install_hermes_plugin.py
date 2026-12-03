@@ -14,7 +14,7 @@ from pathlib import Path
 
 PLUGIN_NAME = "agent-brain"
 ROLLBACK_NAME = f".{PLUGIN_NAME}-rollback"
-EXPECTED_FILES = ("README.md", "__init__.py", "plugin.py", "plugin.yaml", "schemas.py", "tools.py")
+EXPECTED_FILES = ("README.md", "__init__.py", "native.py", "plugin.py", "plugin.yaml", "schemas.py", "tools.py")
 SOURCE = Path(__file__).resolve().parents[1] / "integrations" / "hermes-plugin"
 
 

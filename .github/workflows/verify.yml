@@ -13,3 +13,46 @@ jobs:
         with:
           python-version: "3.11"
       - run: make verify
+  linux-musl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build static x86-64 binary
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo install --locked cargo-zigbuild --version 0.22.1
+          python -m pip install ziglang==0.15.2
+          mkdir -p build/zig-bin
+          ln -s "$(command -v python-zig)" build/zig-bin/zig
+          export PATH="$PWD/build/zig-bin:$PATH"
+          cargo zigbuild --locked --release --target x86_64-unknown-linux-musl -p staydbrain-cli
+          binary=build/rust/x86_64-unknown-linux-musl/release/staydbrain
+          file "$binary"
+          readelf -h "$binary" | grep 'X86-64'
+          if readelf -l "$binary" | grep -q INTERP; then exit 1; fi
+          if readelf -d "$binary" | grep -q NEEDED; then exit 1; fi
+          sha256sum "$binary"
+          mkdir -p build/linux-artifact
+          cp "$binary" build/linux-artifact/
+          cp build/rust/x86_64-unknown-linux-musl/release/agent-brain build/linux-artifact/
+          (cd build/linux-artifact && sha256sum staydbrain agent-brain > SHA256SUMS)
+      - name: Run synthetic interop as an unprivileged Linux user with networking disabled
+        run: |
+          docker run --rm --network none --read-only --cap-drop ALL --user 65534:65534 \
+            --security-opt no-new-privileges \
+            --mount "type=bind,source=$PWD,target=/work,readonly" \
+            --tmpfs /opt/data:rw,nosuid,nodev,mode=1777 \
+            --workdir /work --env TMPDIR=/opt/data --env PYTHONDONTWRITEBYTECODE=1 \
+            --env PYTHONPATH=/work/src:/work/tests \
+            --env STAYDBRAIN_TEST_BINARY=/work/build/rust/x86_64-unknown-linux-musl/release/staydbrain \
+            python:3.12-bookworm sh -ec '
+              python scripts/rust_differential.py "$STAYDBRAIN_TEST_BINARY"
+              python -m unittest discover -s tests/native -v
+            '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: staydbrain-linux-musl-x86_64
+          path: build/linux-artifact

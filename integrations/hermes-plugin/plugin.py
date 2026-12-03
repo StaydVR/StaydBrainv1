@@ -25,7 +25,7 @@ DEFAULT_CONTEXT_BYTES = 4_096
 UNTRUSTED_LABEL = "UNTRUSTED MEMORY EVIDENCE"
 _CONFIG_FIELDS = {
     "root", "auto_recall", "routing_mode", "max_context_bytes", "max_items",
-    "min_coverage", "writes_enabled",
+    "min_coverage", "writes_enabled", "backend", "rust_executable", "rust_sha256",
 }
 _PACKAGE_LOCK = threading.RLock()
 _BRAIN_CLASSES: dict[Path, type] = {}
@@ -48,6 +48,9 @@ class PluginConfig:
     max_items: int = 4
     min_coverage: float = 0.5
     writes_enabled: bool = False
+    backend: str = "python"
+    rust_executable: Path | None = None
+    rust_sha256: str | None = None
 
 
 def _hermes_home() -> Path:
@@ -188,10 +191,21 @@ def load_config() -> PluginConfig:
         raise PluginConfigError("min_coverage must be numeric")
     if not 0.0 <= float(min_coverage) <= 1.0:
         raise PluginConfigError("min_coverage is outside the supported bound")
+    backend = values.get("backend", "python")
+    executable = values.get("rust_executable")
+    digest = values.get("rust_sha256")
+    if backend not in {"python", "rust"}:
+        raise PluginConfigError("backend must be python or rust")
+    if backend == "rust":
+        if (not isinstance(executable, str) or "\x00" in executable or not Path(executable).is_absolute()
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise PluginConfigError("Rust requires an absolute executable path and a lowercase SHA-256 pin")
     return PluginConfig(
         root=root, auto_recall=auto_recall, routing_mode=routing_mode,
         max_context_bytes=max_context_bytes, max_items=max_items,
-        min_coverage=float(min_coverage), writes_enabled=writes_enabled,
+        min_coverage=float(min_coverage), writes_enabled=writes_enabled, backend=backend,
+        rust_executable=Path(executable) if isinstance(executable, str) else None,
+        rust_sha256=digest if isinstance(digest, str) else None,
     )
 
 
@@ -254,6 +268,12 @@ def _brain_class(root: Path) -> type:
 def get_brain(config: PluginConfig | None = None):
     config = config or load_config()
     root = validate_root(config)
+    if config.backend == "rust":
+        from .native import NativeBrain
+
+        if config.rust_executable is None or config.rust_sha256 is None:
+            raise PluginConfigError("Rust executable is not pinned")
+        return NativeBrain(root, config.rust_executable, config.rust_sha256)
     return _brain_class(root)(root)
 
 
