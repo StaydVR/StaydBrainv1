@@ -8,7 +8,6 @@ import stat
 import tempfile
 import uuid
 import zipfile
-from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
@@ -19,7 +18,7 @@ from .audit import append as append_audit
 from .audit import initialize as initialize_audit
 from .audit import verify as verify_audit
 from .config import DEFAULT_CONFIG, Config, load_sources, save_sources
-from .db import connect, transaction
+from .db import connection, retire_index, transaction
 from .errors import SecurityError, ValidationError
 from .obsidian import doctor_issues as obsidian_doctor_issues
 from .obsidian import initialize as initialize_obsidian
@@ -71,7 +70,7 @@ class Brain:
             atomic_write(obj.control / "state/audit-head.json", json_bytes({"seq": 0, "event_hash": "0" * 64}))
         initialize_audit(obj.control)
         initialize_obsidian(obj.root)
-        with connect(obj.db_path):
+        with connection(obj.db_path):
             pass
         return obj
 
@@ -155,7 +154,7 @@ class Brain:
 
     def _audit(self, action: str, object_hash: str, detail: dict[str, Any]) -> None:
         entry = append_audit(self.control, at=utc_now(), action=action, object_hash=object_hash, detail=detail)
-        with connect(self.db_path) as conn:
+        with connection(self.db_path) as conn:
             conn.execute("INSERT OR REPLACE INTO audit(seq,at,action,object_hash,detail,prev_hash,event_hash) VALUES(?,?,?,?,?,?,?)",
                          (entry["seq"], entry["at"], entry["action"], entry["object_hash"],
                           json.dumps(entry["detail"], sort_keys=True, separators=(",", ":")), entry["prev_hash"], entry["event_hash"]))
@@ -200,7 +199,7 @@ class Brain:
         if destination.suffix.lower() != ".md":
             raise ValidationError("only Markdown sources are supported")
         atomic_write(destination, data)
-        with connect(self.db_path) as conn:
+        with connection(self.db_path) as conn:
             conn.execute("INSERT INTO source_checkpoints(source_id,source_path,content_hash,checked_at) VALUES(?,?,?,?) "
                          "ON CONFLICT(source_id,source_path) DO UPDATE SET content_hash=excluded.content_hash,checked_at=excluded.checked_at",
                          (source, str(rel), digest, utc_now()))
@@ -308,7 +307,7 @@ class Brain:
         with lock_directory(self.control):
             parsed = self._parsed_documents()
             if not rebuild:
-                with closing(connect(self.db_path)) as conn:
+                with connection(self.db_path) as conn:
                     self._populate(conn, parsed, False)
                 return {"indexed": len(parsed), "deleted": self._deleted_count()}
             self._rebuild_index(parsed)
@@ -327,14 +326,20 @@ class Brain:
         sidecars = ("-wal", "-shm", "-journal")
         clean(replacement, ("", *sidecars))
         try:
-            with closing(connect(replacement)) as conn:
+            with connection(replacement) as conn:
                 self._populate(conn, parsed, True)
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 conn.execute("PRAGMA journal_mode=DELETE")
-            # Match the native generation guard for readers in this process family.
+            with replacement.open("rb") as file:
+                os.fsync(file.fileno())
+            clean(replacement, sidecars)
             with lock_directory(self.control / "state"):
-                os.replace(replacement, self.db_path)
-                clean(self.db_path, sidecars)
+                for suffix in ("", *sidecars):
+                    reject_symlink_chain(self.db_path.with_name(self.db_path.name + suffix), self.control)
+                with retire_index(self.db_path):
+                    clean(self.db_path, sidecars)
+                    os.replace(replacement, self.db_path)
+                    fsync_directory(self.control)
         finally:
             clean(replacement, ("", *sidecars))
 
@@ -342,7 +347,7 @@ class Brain:
         return self.sync(rebuild=True)
 
     def _deleted_count(self) -> int:
-        with connect(self.db_path, initialize=False) as conn:
+        with connection(self.db_path, initialize=False) as conn:
             return int(conn.execute("SELECT count(*) FROM pages WHERE deleted=1").fetchone()[0])
 
     @staticmethod
@@ -435,7 +440,7 @@ class Brain:
         # chunk tables remain empty until populated. Upgrade that disposable
         # index automatically so the first post-upgrade recall cannot fail
         # silently or require a manual migration command.
-        with connect(self.db_path) as conn:
+        with connection(self.db_path) as conn:
             active_pages = int(conn.execute(
                 "SELECT count(*) FROM pages WHERE deleted=0 AND storage_tier='tracked' "
                 "AND (path LIKE 'brain/pages/%' OR path LIKE 'brain/sources/%')"
@@ -443,7 +448,7 @@ class Brain:
             indexed_chunks = int(conn.execute("SELECT count(*) FROM chunks").fetchone()[0])
         if active_pages and not indexed_chunks:
             self.sync()
-        with connect(self.db_path, initialize=False) as conn:
+        with connection(self.db_path, initialize=False) as conn:
             analysis = analyze_query(conn, query)
             if not analysis["original_terms"]:
                 raise ValidationError("search query has no searchable terms")
@@ -479,7 +484,7 @@ class Brain:
 
     def _entity_row(self, reference: str) -> sqlite3.Row:
         self._require()
-        with connect(self.db_path, initialize=False) as conn:
+        with connection(self.db_path, initialize=False) as conn:
             row = conn.execute("SELECT * FROM pages WHERE (id=? OR slug=?) AND deleted=0", (reference, reference)).fetchone()
         if row is None:
             raise ValidationError("entity not found")
@@ -487,7 +492,7 @@ class Brain:
 
     def entity(self, reference: str) -> dict[str, Any]:
         row = self._entity_row(reference)
-        with connect(self.db_path, initialize=False) as conn:
+        with connection(self.db_path, initialize=False) as conn:
             outbound = [dict(x) for x in conn.execute("SELECT target_ref,target_id,link_type,line FROM links WHERE source_id=? ORDER BY target_ref", (row["id"],))]
             backlinks = [dict(x) for x in conn.execute("SELECT source_id,target_ref,link_type,line FROM links WHERE target_id=? ORDER BY source_id", (row["id"],))]
         return {"id": row["id"], "slug": row["slug"], "title": row["title"], "type": row["type"], "updated": row["updated"],
@@ -504,7 +509,7 @@ class Brain:
         contradictions: list[dict[str, Any]] = []
         stale: list[dict[str, Any]] = []
         cutoff = datetime.now(UTC) - timedelta(days=self.config().stale_after_days)
-        with connect(self.db_path, initialize=False) as conn:
+        with connection(self.db_path, initialize=False) as conn:
             if ids:
                 marks = ",".join("?" for _ in ids)
                 groups = conn.execute(f"SELECT subject,predicate,count(DISTINCT object) n FROM facts WHERE page_id IN ({marks}) "
@@ -629,7 +634,7 @@ class Brain:
             datetime.fromisoformat(since.replace("Z", "+00:00"))
         except ValueError as exc:
             raise ValidationError("invalid timestamp") from exc
-        with connect(self.db_path, initialize=False) as conn:
+        with connection(self.db_path, initialize=False) as conn:
             rows = conn.execute(
                 "SELECT id,slug,title,updated,deleted,path,content_hash FROM pages WHERE updated>=? ORDER BY updated,id",
                 (since,),
@@ -773,7 +778,7 @@ class Brain:
         except (ValidationError, SecurityError, OSError):
             issues.append("audit_chain_invalid"); checks["audit_chain"] = "failed"
         try:
-            with closing(connect(self.db_path, initialize=False, read_only=True)) as conn:
+            with connection(self.db_path, initialize=False, read_only=True) as conn:
                 integrity = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
                 indexed = {r["id"]: r["content_hash"] for r in conn.execute("SELECT id,content_hash FROM pages WHERE deleted=0")}
                 indexed_page_fts = [str(r[0]) for r in conn.execute("SELECT page_id FROM pages_fts ORDER BY page_id")]
@@ -823,7 +828,7 @@ class Brain:
 
     def status(self) -> dict[str, Any]:
         self._require()
-        with connect(self.db_path, initialize=False) as conn:
+        with connection(self.db_path, initialize=False) as conn:
             pages = conn.execute("SELECT count(*) FROM pages WHERE deleted=0").fetchone()[0]
             integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
         return {"pages": pages, "integrity": integrity, "root": str(self.root)}

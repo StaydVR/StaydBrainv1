@@ -641,3 +641,101 @@ with patch.object(dream.os, "kill", pause):
         (control / "state/audit-head.json").write_text("{}")
         for doctor in (self.native.doctor, lambda: OracleBrain(self.native.root).doctor()):
             self.assertIn("audit_chain_invalid", doctor()["issues"])
+
+    def test_python_publish_crash_boundary_cannot_replay_populated_old_wal(self):
+        self.native.remember("Rename Boundary", "Canonical evidence for the rebuilt index.")
+        path = self.native.db_path
+        make_wal = """
+import os, sqlite3, sys
+from pathlib import Path
+
+path = Path(sys.argv[1]) / ".agent-brain/index.sqlite3"
+conn = sqlite3.connect(path)
+conn.execute("PRAGMA journal_mode=WAL")
+conn.execute("PRAGMA wal_autocheckpoint=0")
+conn.execute("CREATE TABLE IF NOT EXISTS retired_schema (label TEXT)")
+conn.execute("INSERT INTO retired_schema VALUES ('synthetic old WAL row')")
+conn.commit()
+os._exit(0)
+"""
+        interrupt = """
+import os, sys
+from unittest.mock import patch
+from agent_brain import Brain
+
+brain = Brain(sys.argv[1])
+rename = os.replace
+def boundary(source, target):
+    if target == brain.db_path:
+        if sys.argv[2] == "after":
+            rename(source, target)
+        os._exit(79)
+    return rename(source, target)
+
+with patch("agent_brain.brain.os.replace", side_effect=boundary):
+    brain.rebuild()
+"""
+        sidecars = [path.with_name(path.name + suffix) for suffix in ("-wal", "-shm", "-journal")]
+        for point in ("before", "after"):
+            with self.subTest(point=point):
+                subprocess.run([sys.executable, "-c", make_wal, self.native.root],
+                               check=True, capture_output=True, timeout=10)
+                self.assertGreater(sidecars[0].stat().st_size, 32)
+                child = subprocess.run([sys.executable, "-c", interrupt, self.native.root, point],
+                                       capture_output=True, timeout=10)
+                self.assertEqual((child.returncode, child.stderr), (79, b""))
+                self.assertFalse(any(sidecar.exists() for sidecar in sidecars))
+                with closing(sqlite3.connect(path)) as conn:
+                    old_schema = conn.execute(
+                        "SELECT name FROM sqlite_master WHERE name = 'retired_schema'"
+                    ).fetchone()
+                    self.assertEqual(bool(old_schema), point == "before")
+                    if old_schema:
+                        self.assertGreater(conn.execute("SELECT count(*) FROM retired_schema").fetchone()[0], 0)
+                    self.assertIsNotNone(conn.execute(
+                        "SELECT id FROM pages WHERE slug = 'rename-boundary'"
+                    ).fetchone())
+        self.assertTrue(self.native.doctor()["ok"])
+
+    def test_python_audit_rechecks_successful_and_torn_first_use_reads(self):
+        from agent_brain import audit
+        from agent_brain.util import atomic_write, exclusive_file_lock
+
+        reference = self.native.control
+        entry = audit.append(reference, at=utc_now(), action="fixture", object_hash="digest", detail={})
+        log_bytes = (reference / "audit.jsonl").read_bytes()
+        head_bytes = (reference / "state/audit-head.json").read_bytes()
+        actual = audit._verify_locked
+
+        for torn in (False, True):
+            with self.subTest(torn=torn):
+                control = self.root / f"legacy-{torn}"
+                (control / "state").mkdir(parents=True)
+                lock = control / "audit.lock"
+                head = control / "state/audit-head.json"
+                log = control / "audit.jsonl"
+                attempts = 0
+
+                def inspect(root):
+                    nonlocal attempts
+                    attempts += 1
+                    if attempts != 1:
+                        return actual(root)
+                    self.assertFalse(lock.exists())
+                    if not torn:
+                        snapshot = actual(root)
+                    with exclusive_file_lock(lock):
+                        atomic_write(log, log_bytes)
+                        if torn:
+                            try:
+                                actual(root)
+                            except engine.ValidationError:
+                                atomic_write(head, head_bytes)
+                                raise
+                            self.fail("initial snapshot should be torn")
+                        atomic_write(head, head_bytes)
+                    return snapshot
+
+                with patch.object(audit, "_verify_locked", side_effect=inspect):
+                    self.assertEqual(audit.verify(control)["entries"], [entry])
+                self.assertEqual(attempts, 2)

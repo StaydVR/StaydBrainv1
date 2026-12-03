@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .brain import Brain, REPORT_NAMESPACE
-from .db import connect
+from .db import connection
 from .errors import AgentBrainError
 from .markdown import links, facts, render
 from .util import atomic_write, exclusive_file_lock, fsync_directory, reject_symlink_chain, sha256, utc_now
@@ -160,7 +160,7 @@ def run_dream(brain: Brain, *, dry_run: bool = False) -> dict[str, Any]:
                 brain.sync()
             except sqlite3.DatabaseError:
                 brain.rebuild()
-            with connect(brain.db_path) as conn:
+            with connection(brain.db_path) as conn:
                 conn.execute("UPDATE runs SET finished=?,status='interrupted',summary=? WHERE kind='dream' AND status='running'",
                              (started, json.dumps({"error_type": "InterruptedRun"})))
                 cursor = conn.execute("INSERT INTO runs(kind,started,status,dry_run,summary) VALUES(?,?,?,?,?)",
@@ -177,7 +177,7 @@ def run_dream(brain: Brain, *, dry_run: bool = False) -> dict[str, Any]:
             if not report_path.exists() or report_path.read_bytes() != report:
                 atomic_write(report_path, report)
             brain.sync()
-            with connect(brain.db_path) as conn:
+            with connection(brain.db_path) as conn:
                 integrity = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
                 backup_tmp = brain.control / "backups" / f"index-{day}.sqlite3.new"
                 backup_final = brain.control / "backups" / f"index-{day}.sqlite3"
@@ -195,14 +195,14 @@ def run_dream(brain: Brain, *, dry_run: bool = False) -> dict[str, Any]:
                 os.replace(backup_tmp, backup_final); fsync_directory(backup_final.parent)
             result["integrity"] = integrity
             summary = json.dumps(result, sort_keys=True, separators=(",", ":"))
-            with connect(brain.db_path) as conn:
+            with connection(brain.db_path) as conn:
                 conn.execute("UPDATE runs SET finished=?,status='ok',summary=? WHERE id=?", (utc_now(), summary, run_id))
             brain._audit("dream", sha256(report), {"run_id": run_id, "report": f"brain/reports/dream-{day}.md"})
             return result
         except BaseException as exc:
             if run_id is not None:
                 try:
-                    with connect(brain.db_path) as conn:
+                    with connection(brain.db_path) as conn:
                         conn.execute("UPDATE runs SET finished=?,status='failed',summary=? WHERE id=?",
                                      (utc_now(), json.dumps({"error_type": type(exc).__name__}), run_id))
                 except sqlite3.DatabaseError:

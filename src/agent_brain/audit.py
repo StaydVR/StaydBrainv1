@@ -4,8 +4,9 @@ import json
 import fcntl
 import os
 import stat
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .errors import SecurityError, ValidationError
 from .util import append_durable, atomic_write, exclusive_file_lock, fsync_directory, json_bytes, reject_symlink_chain, sha256
@@ -37,13 +38,15 @@ def initialize(control: Path) -> None:
         fsync_directory(control)
 
 
-def verify(control: Path) -> dict[str, Any]:
+@contextmanager
+def _shared_lock(control: Path) -> Iterator[bool]:
     path = control / "audit.lock"
     try:
         reject_symlink_chain(path, control)
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        return _verify_locked(control)
+        yield False
+        return
     except (OSError, SecurityError) as exc:
         raise AuditLockError("audit lock cannot be acquired") from exc
     try:
@@ -53,9 +56,25 @@ def verify(control: Path) -> dict[str, Any]:
             fcntl.flock(fd, fcntl.LOCK_SH)
         except OSError as exc:
             raise AuditLockError("audit lock cannot be acquired") from exc
-        return _verify_locked(control)
+        yield True
     finally:
         os.close(fd)
+
+
+def verify(control: Path) -> dict[str, Any]:
+    with _shared_lock(control) as held:
+        if held:
+            return _verify_locked(control)
+    # A legacy vault can gain its first writer during this inspection.
+    try:
+        snapshot = _verify_locked(control)
+    except (OSError, SecurityError, ValidationError):
+        with _shared_lock(control) as held:
+            if held:
+                return _verify_locked(control)
+        raise
+    with _shared_lock(control) as held:
+        return _verify_locked(control) if held else snapshot
 
 
 def _verify_locked(control: Path) -> dict[str, Any]:

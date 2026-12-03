@@ -21,11 +21,27 @@ pub(crate) fn initialize(control: &Path) -> Result<()> {
 }
 
 pub fn verify(control: &Path) -> Result<Value> {
+    verify_inspecting(control, verify_locked)
+}
+
+fn verify_inspecting(control: &Path, inspect: impl Fn(&Path) -> Result<Value>) -> Result<Value> {
     let lock = control.join("audit.lock");
-    let _reader = fs::reject_symlink_chain(&lock, control)
-        .and_then(|()| fs::lock_shared_if_present(&lock))
-        .map_err(|_| Error::new(LOCK_ERROR, "audit lock cannot be acquired"))?;
-    verify_locked(control)
+    let reader = || {
+        fs::reject_symlink_chain(&lock, control)
+            .and_then(|()| fs::lock_shared_if_present(&lock))
+            .map_err(|_| Error::new(LOCK_ERROR, "audit lock cannot be acquired"))
+    };
+    if let Some(_shared) = reader()? {
+        return inspect(control);
+    }
+
+    // Reopen even after a failed snapshot. A first append can create the
+    // lock and change the log or head while this legacy read is in progress.
+    let snapshot = inspect(control);
+    if let Some(_shared) = reader()? {
+        return inspect(control);
+    }
+    snapshot
 }
 
 fn verify_locked(control: &Path) -> Result<Value> {
@@ -115,5 +131,64 @@ impl Lines for [u8] {
         let count = self.iter().filter(|&&byte| byte == b'\n').count()
             + usize::from(!self.is_empty() && !self.ends_with(b"\n"));
         self.split(|&byte| byte == b'\n').take(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn first_writer_invalidates_successful_and_torn_unlocked_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let reference = root.join("committed");
+        std::fs::create_dir_all(reference.join("state")).unwrap();
+        let entry = append(
+            &reference,
+            "2026-12-03T08:00:00Z",
+            "fixture",
+            "digest",
+            json!({}),
+        )
+        .unwrap();
+        let paths = |control: &Path| {
+            (
+                control.join("audit.jsonl"),
+                control.join("state/audit-head.json"),
+            )
+        };
+        let (original_log, original_head) = paths(&reference);
+        let log_data = fs::read(&original_log).unwrap();
+        let head_data = fs::read(&original_head).unwrap();
+
+        for torn in [false, true] {
+            let legacy = root.join(if torn { "torn" } else { "stale" });
+            std::fs::create_dir_all(legacy.join("state")).unwrap();
+            let attempts = Cell::new(0);
+            let result = verify_inspecting(&legacy, |control| {
+                let count = attempts.get();
+                attempts.set(count + 1);
+                if count != 0 {
+                    return verify_locked(control);
+                }
+                assert!(!control.join("audit.lock").exists());
+                let snapshot = (!torn).then(|| verify_locked(control));
+                let _writer = writer_lock(control)?;
+                let (log, head) = paths(control);
+                fs::append_durable(&log, &log_data)?;
+                let snapshot = snapshot.unwrap_or_else(|| {
+                    let result = verify_locked(control);
+                    assert!(result.is_err());
+                    result
+                });
+                fs::atomic_write(&head, &head_data, 0o600)?;
+                snapshot
+            })
+            .unwrap();
+            assert_eq!(attempts.get(), 2);
+            assert_eq!(result["entries"], json!([entry]));
+        }
     }
 }
