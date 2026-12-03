@@ -1,5 +1,6 @@
 """Cross-language fixtures for public time and maintenance APIs."""
 
+import gc
 import hashlib
 import json
 import os
@@ -30,11 +31,14 @@ class MaintenanceParity(unittest.TestCase):
         Brain.init(self.source)
 
     def run_pair(self, now, op, policy, python_path):
+        # Closing fixture connections checkpoints any WAL before copying.
+        gc.collect()
         roots = [self.workspace / name for name in ("oracle", "native")]
         for root in roots:
             if root.exists():
                 shutil.rmtree(root)
-            shutil.copytree(self.source, root)
+            shutil.copytree(self.source, root,
+                            ignore=shutil.ignore_patterns("index.sqlite3-wal", "index.sqlite3-shm"))
         commands = [[sys.executable, self.oracle], [self.driver]]
         results = [
             subprocess.run([*command, root, now, op, policy], cwd=self.workspace,

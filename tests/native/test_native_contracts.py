@@ -393,8 +393,10 @@ class NativeInterop(unittest.TestCase):
     def test_cli_non_utf8_rebuild_keeps_sibling_sidecars(self):
         raw = Path(os.fsdecode(os.fsencode(self.root) + b"/vault-\xff"))
         sibling = self.root / "vault-�"
-        oracle = OracleBrain.init(raw)
-        oracle.remember("Non-UTF8 Vault Note", "Synthetic vault fixture.")
+        # Exit the fixture writer before exercising a generation swap.
+        for operation in [("init",), ("remember", "Non-UTF8 Vault Note", "Synthetic vault fixture.")]:
+            subprocess.run([sys.executable, "-m", "staydbrain", "--root", raw, *operation],
+                           check=True, capture_output=True, timeout=15)
         sibling_brain = NativeBrain.init(sibling)
         for suffix in ("-wal", "-shm", "-journal", ".new-shm"):
             Path(str(sibling_brain.db_path) + suffix).write_bytes(b"sibling sentinel")
