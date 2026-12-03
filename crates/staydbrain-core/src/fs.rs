@@ -88,7 +88,8 @@ pub fn reject_symlink_chain(path: &Path, stop: &Path) -> Result<()> {
 
 /// Check the path before canonicalization, including ancestors erased by "..".
 pub(crate) fn reject_source_symlinks(path: &Path) -> Result<()> {
-    for node in std::path::absolute(path)?.ancestors() {
+    let absolute: PathBuf = std::path::absolute(path)?.components().collect();
+    for node in absolute.ancestors() {
         if node.is_symlink() {
             return Err(Error::security("symlink"));
         }
@@ -196,14 +197,6 @@ fn directory_lock(path: &Path, kind: libc::c_int) -> Result<File> {
 }
 
 pub(crate) fn lock(path: &Path) -> Result<File> {
-    lock_file(path, libc::LOCK_EX)
-}
-
-pub(crate) fn lock_shared(path: &Path) -> Result<File> {
-    lock_file(path, libc::LOCK_SH)
-}
-
-fn lock_file(path: &Path, kind: libc::c_int) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -212,6 +205,23 @@ fn lock_file(path: &Path, kind: libc::c_int) -> Result<File> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
+    flock_file(file, libc::LOCK_EX)
+}
+
+pub(crate) fn lock_shared_if_present(path: &Path) -> Result<Option<File>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    flock_file(file, libc::LOCK_SH).map(Some)
+}
+
+fn flock_file(file: File, kind: libc::c_int) -> Result<File> {
     if !file.metadata()?.is_file() {
         return Err(Error::security("unsafe_path"));
     }

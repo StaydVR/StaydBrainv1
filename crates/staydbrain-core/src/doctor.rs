@@ -22,7 +22,10 @@ impl Brain {
             issues.push("config_or_source_registry_invalid");
             checks["config"] = json!("failed");
         }
-        let parsed = match self.require().and_then(|_| self.parsed()) {
+        let parsed = match self
+            .require()
+            .and_then(|_| self.clone().read_only().parsed())
+        {
             Ok(parsed) => {
                 checks["canonical_documents"] = json!(parsed.len());
                 parsed
@@ -35,6 +38,10 @@ impl Brain {
         };
         match self.require().and_then(|_| audit::verify(&self.control)) {
             Ok(audit) => checks["audit_chain"] = json!(audit["entries"].as_array().unwrap().len()),
+            Err(error) if error.kind == audit::LOCK_ERROR => {
+                issues.push("audit_lock_unavailable");
+                checks["audit_chain"] = json!("unavailable");
+            }
             Err(_) => {
                 issues.push("audit_chain_invalid");
                 checks["audit_chain"] = json!("failed");
@@ -52,7 +59,7 @@ impl Brain {
     }
 
     fn inspect_index(&self, parsed: &[Parsed], checks: &mut Value) -> Result<bool> {
-        let conn = self.database(false)?;
+        let conn = self.clone().read_only().database(false)?;
         let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         let ids = rows(
             &conn,

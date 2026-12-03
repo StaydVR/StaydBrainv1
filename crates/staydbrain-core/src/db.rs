@@ -1,5 +1,7 @@
 use crate::{Error, Result, fs};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, limits::Limit};
+use rusqlite::{
+    Connection, DropBehavior, OpenFlags, Transaction, TransactionBehavior, limits::Limit,
+};
 use std::{
     fs::File,
     ops::{Deref, DerefMut},
@@ -55,6 +57,17 @@ pub(crate) fn open(path: &Path, read_only: bool) -> Result<Connection> {
     let dir = fs::parent(path)?;
     for suffix in ["", "-wal", "-shm", "-journal"] {
         fs::reject_symlink_chain(&fs::suffixed(path, suffix), dir)?;
+    }
+    if !read_only
+        && !path.exists()
+        && SIDECARS
+            .iter()
+            .any(|suffix| fs::suffixed(path, suffix).exists())
+    {
+        return Err(Error::new(
+            "DatabaseError",
+            "index sidecars exist without their database",
+        ));
     }
     let flags = OpenFlags::SQLITE_OPEN_NOFOLLOW
         | if read_only {
@@ -163,13 +176,9 @@ fn quiesce(conn: &Connection) -> rusqlite::Result<()> {
             if mode != "delete" {
                 return Ok(false);
             }
-            conn.execute_batch("BEGIN EXCLUSIVE;")?;
-            let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-            if mode == "delete" {
-                return Ok(true);
-            }
-            conn.execute_batch("ROLLBACK;")?;
-            Ok(false)
+            lock_rollback_generation(conn, |transaction| {
+                transaction.query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            })
         })();
         match result {
             Ok(true) => return Ok(()),
@@ -192,6 +201,20 @@ fn quiesce(conn: &Connection) -> rusqlite::Result<()> {
     }
 }
 
+fn lock_rollback_generation(
+    conn: &Connection,
+    journal_mode: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<String>,
+) -> rusqlite::Result<bool> {
+    let mut transaction = Transaction::new_unchecked(conn, TransactionBehavior::Exclusive)?;
+    if journal_mode(&transaction)? == "delete" {
+        // Keep SQLite's exclusive rollback-journal lock until publication ends.
+        transaction.set_drop_behavior(DropBehavior::Ignore);
+        return Ok(true);
+    }
+    transaction.rollback()?;
+    Ok(false)
+}
+
 fn replace(
     path: &Path,
     replacement: &Path,
@@ -200,18 +223,15 @@ fn replace(
     let dir = fs::parent(path)?;
     let _exclusive = fs::lock_directory(&dir.join("state"))?;
     let result = (|| {
-        fs::reject_symlink_chain(path, dir)?;
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            fs::reject_symlink_chain(&fs::suffixed(path, suffix), dir)?;
+        }
         // The native guard blocks new native opens. SQLite's rollback-journal
         // exclusive lock also drains readers using the Python connection API.
         let _old = if path.exists() {
             let conn = open(path, false)?;
             match quiesce(&conn) {
-                Ok(()) => {
-                    clean(path, false)?;
-                    Some(conn)
-                }
-                // A standalone corrupt index can be discarded. Sidecars could
-                // hold recovery data; leave them intact if SQLite cannot open it.
+                Ok(()) => Some(conn),
                 Err(error)
                     if matches!(
                         error.sqlite_error_code(),
@@ -219,24 +239,18 @@ fn replace(
                             rusqlite::ErrorCode::NotADatabase
                                 | rusqlite::ErrorCode::DatabaseCorrupt
                         )
-                    ) && SIDECARS
-                        .iter()
-                        .all(|suffix| !fs::suffixed(path, suffix).exists()) =>
+                    ) =>
                 {
+                    // Close any SQLite handles before retiring a corrupt generation.
+                    drop(conn);
                     None
                 }
                 Err(error) => return Err(error.into()),
             }
         } else {
-            for suffix in SIDECARS {
-                if fs::suffixed(path, suffix).exists() {
-                    return Err(Error::validation(
-                        "index sidecars exist without their database",
-                    ));
-                }
-            }
             None
         };
+        clean(path, false)?;
         // The old database is recoverable until this single atomic rename.
         let installed = publish(replacement, path);
         installed.and(fs::sync_dir(dir))
@@ -260,6 +274,26 @@ mod tests {
         let conn = open(path, true).unwrap();
         conn.query_row("SELECT id FROM generation", [], |r| r.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn rolls_back_exclusive_transaction_before_retry() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(!lock_rollback_generation(&conn, |_| Ok("wal".into())).unwrap());
+        assert!(conn.is_autocommit());
+        let retry = lock_rollback_generation(&conn, |_| {
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            ))
+        });
+        assert_eq!(
+            retry.unwrap_err().sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert!(conn.is_autocommit());
+        assert!(lock_rollback_generation(&conn, |_| Ok("delete".into())).unwrap());
+        assert!(!conn.is_autocommit());
     }
 
     #[test]

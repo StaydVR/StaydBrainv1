@@ -1052,3 +1052,92 @@ fn shared_front_matter_accepts_hour_only_timestamps() {
         assert_eq!(markdown::timestamp(parsed.field(field)), Some(expected));
     }
 }
+
+#[test]
+fn rebuild_and_dream_discard_corrupt_or_orphaned_index_sidecars() {
+    for (missing, dream) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (_dir, brain) = fixture();
+        remember(&brain, "Recovery fixture", "Preserved canonical evidence.");
+        let index = brain.root().join(".agent-brain/index.sqlite3");
+        if missing {
+            std::fs::remove_file(&index).unwrap();
+        } else {
+            std::fs::write(&index, b"not a SQLite database").unwrap();
+        }
+        let sidecars = [
+            "index.sqlite3-wal",
+            "index.sqlite3-shm",
+            "index.sqlite3-journal",
+        ];
+        for name in sidecars {
+            std::fs::write(index.with_file_name(name), b"disposable damaged sidecar").unwrap();
+        }
+        if dream {
+            assert_eq!(run_dream(&brain, false).unwrap()["integrity"], "ok");
+            assert!(
+                brain
+                    .root()
+                    .join(".agent-brain/backups/index-2026-11-16.sqlite3")
+                    .is_file()
+            );
+        } else {
+            assert_eq!(brain.rebuild().unwrap()["indexed"], 2);
+        }
+        assert_eq!(
+            brain.entity("recovery-fixture").unwrap()["body"],
+            "Preserved canonical evidence.\n"
+        );
+        assert_eq!(brain.doctor()["ok"], true);
+        for name in sidecars {
+            let path = index.with_file_name(name);
+            if path.exists() {
+                assert_ne!(std::fs::read(path).unwrap(), b"disposable damaged sidecar");
+            }
+        }
+    }
+}
+
+#[test]
+fn source_symlink_with_trailing_separator_is_rejected() {
+    let (_dir, brain) = fixture();
+    let actual = brain.root().join("actual");
+    std::fs::create_dir(&actual).unwrap();
+    let alias = brain.root().join("linked");
+    std::os::unix::fs::symlink(&actual, &alias).unwrap();
+    let mut trailing = alias.into_os_string();
+    trailing.push("///");
+    let trailing = std::path::PathBuf::from(trailing);
+    let config = brain.root().join(".agent-brain/config.toml");
+    fs::atomic_write(
+        &config,
+        format!("allowlisted_roots = [{}]\n", json!(actual)),
+        0o600,
+    )
+    .unwrap();
+    assert_eq!(
+        brain
+            .register_source("test", &trailing, "tracked")
+            .unwrap_err()
+            .reasons,
+        ["symlink"]
+    );
+    fs::atomic_write(
+        &config,
+        format!("allowlisted_roots = [{}]\n", json!(trailing)),
+        0o600,
+    )
+    .unwrap();
+    assert_eq!(brain.config().unwrap_err().reasons, ["symlink"]);
+}
+
+#[test]
+fn timestamps_reject_bracketed_timezone_annotations() {
+    for stamp in [
+        "2026-12-03T04:00:00Z[America/New_York]",
+        "2026-12-03T04:00:00-05:00[America/New_York]",
+        "2026-12-03T04:00[!UTC]",
+        "2026-12-03T04:00[UTC]",
+    ] {
+        assert!(markdown::timestamp(stamp).is_none(), "{stamp}");
+    }
+}

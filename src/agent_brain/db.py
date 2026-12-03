@@ -108,17 +108,20 @@ def _limits(conn: sqlite3.Connection) -> None:
         conn.setlimit(category, value)
 
 
-def connect(path: Path, *, initialize: bool = True) -> sqlite3.Connection:
-    conn = sqlite3.connect(path, timeout=5.0)
+def connect(path: Path, *, initialize: bool = True, read_only: bool = False) -> sqlite3.Connection:
+    target = path.absolute().as_uri() + "?mode=ro" if read_only else path
+    conn = sqlite3.connect(target, uri=read_only, timeout=5.0)
     try:
-        path.chmod(0o600)
+        if not read_only:
+            path.chmod(0o600)
         conn.row_factory = sqlite3.Row
         _limits(conn)
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=FULL")
-        if initialize:
+        if not read_only:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=FULL")
+        if initialize and not read_only:
             conn.executescript(SCHEMA)
             _migrate(conn)
         try:

@@ -135,14 +135,14 @@ pub fn timestamp(value: &str) -> Option<Timestamp> {
         }
         let rest = &value[end..];
         let time = &rest[rest.chars().next()?.len_utf8()..];
-        if time.is_empty() || !time.as_bytes()[0].is_ascii_digit() {
+        if time.is_empty() || !time.as_bytes()[0].is_ascii_digit() || time.contains(['[', ']']) {
             continue;
         }
         let normalized = format!("{date}T{time}");
         if let Ok(stamp) = normalized.parse::<Timestamp>() {
             return Some(stamp);
         }
-        if !time.contains(['+', '-', 'z', 'Z', '['])
+        if !time.contains(['+', '-', 'z', 'Z'])
             && let Ok(civil) = normalized.parse::<DateTime>()
         {
             return Offset::UTC.to_timestamp(civil).ok();

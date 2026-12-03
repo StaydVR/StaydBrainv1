@@ -3,14 +3,28 @@ use crate::{
     wire::{self, Profile},
 };
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{fs::File, path::Path};
 
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
-pub fn verify(control: &Path) -> Result<Value> {
+pub(crate) const LOCK_ERROR: &str = "AuditLockError";
+
+fn writer_lock(control: &Path) -> Result<File> {
     let lock = control.join("audit.lock");
     fs::reject_symlink_chain(&lock, control)?;
-    let _reader = fs::lock_shared(&lock)?;
+    fs::lock(&lock)
+}
+
+pub(crate) fn initialize(control: &Path) -> Result<()> {
+    let _writer = writer_lock(control)?;
+    fs::sync_dir(control)
+}
+
+pub fn verify(control: &Path) -> Result<Value> {
+    let lock = control.join("audit.lock");
+    let _reader = fs::reject_symlink_chain(&lock, control)
+        .and_then(|()| fs::lock_shared_if_present(&lock))
+        .map_err(|_| Error::new(LOCK_ERROR, "audit lock cannot be acquired"))?;
     verify_locked(control)
 }
 
@@ -76,9 +90,7 @@ pub fn append(
     object_hash: &str,
     detail: Value,
 ) -> Result<Value> {
-    let lock = control.join("audit.lock");
-    fs::reject_symlink_chain(&lock, control)?;
-    let _lock = fs::lock(&lock)?;
+    let _lock = writer_lock(control)?;
     let state = verify_locked(control)?;
     let mut entry = json!({"seq":state["entries"].as_array().unwrap().len()+1,
         "at":at,"action":action,"object_hash":object_hash,"detail":detail,"prev_hash":state["head"]});

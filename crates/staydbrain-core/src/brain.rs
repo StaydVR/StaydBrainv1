@@ -176,6 +176,7 @@ impl Brain {
                 fs::atomic_write(&path, data, 0o600)?;
             }
         }
+        audit::initialize(&brain.control)?;
         obsidian::initialize(&brain.root)?;
         brain.database(true)?;
         Ok(brain)

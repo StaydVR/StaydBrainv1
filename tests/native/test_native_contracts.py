@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import fcntl
 import functools
+import select
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import os
 import sqlite3
@@ -465,17 +467,177 @@ class NativeInterop(unittest.TestCase):
         old_head = head.read_bytes()
         append(control, at=utc_now(), action="fixture", object_hash="digest", detail={})
         committed_head = head.read_bytes()
-        with (control / "audit.lock").open("rb") as advisory:
-            fcntl.flock(advisory, fcntl.LOCK_EX)
-            head.write_bytes(old_head)
-            with subprocess.Popen([BINARY, "--root", str(self.native.root), "doctor"],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+        for command in ([BINARY], [sys.executable, "-m", "staydbrain"]):
+            with (control / "audit.lock").open("rb") as advisory:
+                fcntl.flock(advisory, fcntl.LOCK_EX)
+                head.write_bytes(old_head)
+                with subprocess.Popen([*command, "--root", str(self.native.root), "doctor"],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                    try:
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            process.wait(timeout=0.15)
+                        head.write_bytes(committed_head)
+                    finally:
+                        fcntl.flock(advisory, fcntl.LOCK_UN)
+                        stdout, stderr = process.communicate(timeout=10)
+                    self.assertEqual((process.returncode, stderr), (0, ""))
+                    self.assertEqual(json.loads(stdout)["checks"]["audit_chain"], 2)
+
+    def python_process(self, code):
+        return subprocess.Popen(
+            [sys.executable, "-c", code, self.native.root], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+
+    def ready(self, child, expected):
+        self.assertTrue(select.select([child.stdout], [], [], 8)[0], expected)
+        self.assertEqual(child.stdout.readline().strip(), expected)
+
+    def signal(self, child):
+        child.stdin.write("continue\n")
+        child.stdin.flush()
+
+    def test_python_and_native_rebuild_serialize_replacement_publication(self):
+        self.native.remember("Rebuild fixture", "Local content.")
+        python_code = """
+import json
+import sys
+from agent_brain import Brain
+
+brain = Brain(sys.argv[1])
+populate = brain._populate
+
+def pause(conn, parsed, rebuild):
+    assert rebuild
+    print("replacement open", flush=True)
+    assert sys.stdin.readline()
+    return populate(conn, parsed, rebuild)
+
+brain._populate = pause
+print(json.dumps(brain.rebuild()))
+"""
+        replacement = self.native.control / "index.sqlite3.new"
+        with self.python_process(python_code) as python:
+            try:
+                self.ready(python, "replacement open")
+                inode = replacement.stat().st_ino
+                with subprocess.Popen([BINARY, "--root", str(self.native.root), "rebuild"],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as rust:
+                    try:
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            rust.wait(timeout=0.2)
+                        self.assertEqual(replacement.stat().st_ino, inode)
+                        self.signal(python)
+                        py_out, py_err = python.communicate(timeout=10)
+                        self.assertEqual((python.returncode, py_err, json.loads(py_out)), (0, "", {"indexed": 2, "deleted": 0}))
+                    finally:
+                        if python.poll() is None:
+                            python.kill()
+                        rust_out, rust_err = rust.communicate(timeout=12)
+                    self.assertEqual((rust.returncode, rust_err, json.loads(rust_out)), (0, "", {"indexed": 2, "deleted": 0}))
+            finally:
+                if python.poll() is None:
+                    python.kill()
+        self.assertFalse(replacement.exists())
+        self.assertTrue(self.native.doctor()["ok"])
+
+    def test_dream_lock_serializes_mixed_stale_takeover_and_release(self):
+        lock = self.native.control / "dream.lock"
+        lock.write_text("2147483647")
+        python_code = """
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from agent_brain import dream
+
+path = Path(sys.argv[1]) / ".agent-brain/dream.lock"
+def pause(pid, signum):
+    assert pid == 2147483647 and signum == 0
+    print("stale check", flush=True)
+    assert sys.stdin.readline()
+    raise ProcessLookupError
+
+with patch.object(dream.os, "kill", pause):
+    with dream.DreamLock(path):
+        print("python owns lock", flush=True)
+        assert sys.stdin.readline()
+"""
+        command = [BINARY, "--root", str(self.native.root), "dream", "--dry-run"]
+        with self.python_process(python_code) as python:
+            try:
+                self.ready(python, "stale check")
+                with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as contender:
+                    try:
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            contender.wait(timeout=0.2)
+                        self.signal(python)
+                        self.ready(python, "python owns lock")
+                        _, errors = contender.communicate(timeout=10)
+                    finally:
+                        if contender.poll() is None:
+                            contender.kill()
+                    self.assertEqual(contender.returncode, 2)
+                    self.assertIn("already running", errors)
+                self.assertEqual(int(lock.read_text()), python.pid)
+
+                # Simulate replacement of the pathname while Python still holds its old FD.
+                lock.rename(lock.with_suffix(".old"))
+                fd = os.open(self.native.control, os.O_RDONLY)
                 try:
-                    with self.assertRaises(subprocess.TimeoutExpired):
-                        process.wait(timeout=0.15)
-                    head.write_bytes(committed_head)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as rust:
+                        try:
+                            deadline = time.monotonic() + 5
+                            while time.monotonic() < deadline:
+                                if lock.exists() and lock.stat().st_size:
+                                    break
+                                time.sleep(0.01)
+                            self.assertEqual(int(lock.read_text()), rust.pid)
+                            self.signal(python)
+                            _, errors = python.communicate(timeout=10)
+                            self.assertEqual((python.returncode, errors), (0, ""))
+                            self.assertEqual(int(lock.read_text()), rust.pid)
+                        finally:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                            _, errors = rust.communicate(timeout=10)
+                        self.assertEqual((rust.returncode, errors), (0, ""))
                 finally:
-                    fcntl.flock(advisory, fcntl.LOCK_UN)
-                    stdout, stderr = process.communicate(timeout=10)
-                self.assertEqual((process.returncode, stderr), (0, ""))
-                self.assertEqual(json.loads(stdout)["checks"]["audit_chain"], 2)
+                    os.close(fd)
+            finally:
+                if python.poll() is None:
+                    python.kill()
+        self.assertFalse(lock.exists())
+
+    def test_audit_verification_is_read_only_and_distinguishes_lock_failure(self):
+        control = self.native.control
+        lock = control / "audit.lock"
+        self.assertTrue(lock.is_file())
+        with closing(sqlite3.connect(self.native.db_path)) as db:
+            db.execute("PRAGMA journal_mode=DELETE").fetchone()
+        self.native.db_path.chmod(0o400)
+        lock.unlink()
+        for doctor in (self.native.doctor, lambda: OracleBrain(self.native.root).doctor()):
+            with self.subTest(doctor=doctor):
+                self.assertEqual(doctor()["checks"]["audit_chain"], 0)
+                self.assertFalse(lock.exists())
+                self.assertEqual(self.native.db_path.stat().st_mode & 0o777, 0o400)
+        lock.touch(mode=0o400)
+        control.chmod(0o500)
+        try:
+            for doctor in (self.native.doctor, lambda: OracleBrain(self.native.root).doctor()):
+                report = doctor()
+                self.assertTrue(report["ok"], report)
+                self.assertEqual(report["checks"]["audit_chain"], 0)
+        finally:
+            control.chmod(0o700)
+        lock.unlink()
+        lock.mkdir()
+        for doctor in (self.native.doctor, lambda: OracleBrain(self.native.root).doctor()):
+            report = doctor()
+            self.assertIn("audit_lock_unavailable", report["issues"])
+            self.assertNotIn("audit_chain_invalid", report["issues"])
+            self.assertEqual(report["checks"]["audit_chain"], "unavailable")
+        lock.rmdir()
+        (control / "state/audit-head.json").write_text("{}")
+        for doctor in (self.native.doctor, lambda: OracleBrain(self.native.root).doctor()):
+            self.assertIn("audit_chain_invalid", doctor()["issues"])
