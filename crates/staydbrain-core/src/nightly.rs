@@ -6,7 +6,7 @@ use crate::{
     markdown::{self, Document},
     wire::{self, Profile},
 };
-use chrono::{DateTime, Days, Duration, LocalResult, NaiveDate, TimeZone, Utc};
+use jiff::{Timestamp, ToSpan, civil::Date, tz::Offset};
 use regex::{Captures, Regex};
 use serde_json::{Value, json};
 use std::{
@@ -62,12 +62,12 @@ pub struct Snapshot {
 }
 
 pub trait SourceAdapter {
-    fn collect(&self, day: NaiveDate) -> Result<Snapshot>;
+    fn collect(&self, day: Date) -> Result<Snapshot>;
 }
 
 pub struct FakeOpsAdapter;
 impl SourceAdapter for FakeOpsAdapter {
-    fn collect(&self, _day: NaiveDate) -> Result<Snapshot> {
+    fn collect(&self, _day: Date) -> Result<Snapshot> {
         Ok(Snapshot {
             journal: "Synthetic Harbor Cottage inspection completed.".into(),
             meetings: vec![Meeting {
@@ -84,34 +84,25 @@ impl SourceAdapter for FakeOpsAdapter {
     }
 }
 
-pub fn next_run(config: &Config, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
-    let zone = config.nightly_timezone;
-    let day = now.with_timezone(&zone).date_naive();
-    let invalid = || Error::validation("cannot resolve schedule");
+pub fn next_run(config: &Config, now: Timestamp) -> Result<Timestamp> {
+    let zone = &config.nightly_timezone;
+    let day = zone.to_datetime(now).date();
+    let invalid = |_| Error::validation("cannot resolve schedule");
     for offset in 0..3 {
         let wall = day
-            .checked_add_days(Days::new(offset))
-            .ok_or_else(invalid)?
-            .and_time(config.nightly_time);
-        let candidate = match zone.from_local_datetime(&wall) {
-            LocalResult::Single(value) => value.to_utc(),
-            LocalResult::Ambiguous(first, second) => first.min(second).to_utc(),
-            LocalResult::None => {
-                // Python uses the pre-transition offset for a gap, preserving minutes into it.
-                let previous = (1..=2880)
-                    .find_map(|minutes| {
-                        wall.checked_sub_signed(Duration::minutes(minutes))
-                            .and_then(|time| zone.from_local_datetime(&time).latest())
-                    })
-                    .ok_or_else(invalid)?;
-                (previous + (wall - previous.naive_local())).to_utc()
-            }
-        };
+            .checked_add(offset.days())
+            .map_err(invalid)?
+            .to_datetime(config.nightly_time);
+        // Compatible disambiguation mirrors Python's fold=0 and advances through gaps.
+        let candidate = zone
+            .to_ambiguous_timestamp(wall)
+            .compatible()
+            .map_err(invalid)?;
         if candidate > now {
             return Ok(candidate);
         }
     }
-    Err(invalid())
+    Err(Error::validation("cannot resolve schedule"))
 }
 
 static MEETING_KEY: LazyLock<Regex> =
@@ -127,7 +118,7 @@ fn stage(
     relative: &str,
     title: &str,
     body: &str,
-    day: NaiveDate,
+    day: Date,
     kind: &str,
 ) -> Result<(PathBuf, String)> {
     let path = brain.brain_dir.join(fs::safe_relative(relative)?);
@@ -180,7 +171,7 @@ fn bullets(items: impl IntoIterator<Item = impl AsRef<str>>) -> String {
 pub fn nightly_sync(
     brain: &Brain,
     adapters: &[&dyn SourceAdapter],
-    day: NaiveDate,
+    day: Date,
 ) -> Result<Vec<VerifiedFact>> {
     brain.require_write()?;
     let snapshots = adapters
@@ -218,7 +209,7 @@ pub fn nightly_sync(
             );
             let relative = format!(
                 "Meetings/{}/{day}-{i}-{}.md",
-                day.format("%Y/%m"),
+                day.strftime("%Y/%m"),
                 meeting.key
             );
             staged.push(stage(
@@ -255,8 +246,13 @@ pub fn nightly_sync(
         staged.push(stage(brain, &relative, title, &body, day, "ops-sync")?);
     }
     let fresh: HashSet<_> = staged.iter().map(|(p, _)| p.clone()).collect();
-    let cutoff = day.and_hms_opt(0, 0, 0).unwrap().and_utc()
-        - Duration::days(brain.config()?.stale_after_days);
+    let cutoff = Offset::UTC
+        .to_timestamp(
+            day.checked_sub(brain.config()?.stale_after_days.days())
+                .map_err(|_| Error::validation("invalid maintenance day"))?
+                .at(0, 0, 0, 0),
+        )
+        .map_err(|_| Error::validation("invalid maintenance day"))?;
     for mut p in brain.parsed()? {
         if !fresh.contains(&p.path)
             && p.tier == "tracked"
@@ -294,16 +290,18 @@ pub fn repair_easy(
     let slugs: HashSet<_> = documents.iter().map(|p| p.doc.field("slug")).collect();
     let mut safely_named: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     let mut rendered = Vec::new();
+    let mut unsluggable = false;
     for p in &documents {
         let text = markdown::render(&p.doc.meta, &p.doc.body)?;
-        if !SENSITIVE.is_match(&text)
-            && policy.permits(&p.doc)
-            && let Ok(name) = markdown::slug(p.doc.field("title"))
-        {
-            safely_named
-                .entry(name)
-                .or_default()
-                .push(p.doc.field("slug"));
+        match markdown::slug(p.doc.field("title")) {
+            Ok(name) if !SENSITIVE.is_match(&text) && policy.permits(&p.doc) => {
+                safely_named
+                    .entry(name)
+                    .or_default()
+                    .push(p.doc.field("slug"));
+            }
+            Err(_) => unsluggable = true,
+            _ => {}
         }
         rendered.push(text);
     }
@@ -323,6 +321,13 @@ pub fn repair_easy(
         if let Some(reason) = reason {
             review.push(json!({"slug":slug,"reason":reason}));
             continue;
+        }
+        if unsluggable
+            && markdown::LINK
+                .captures_iter(&p.doc.body)
+                .any(|link| !slugs.contains(&link["destination"]))
+        {
+            return Err(Error::validation("title cannot produce a safe slug"));
         }
         let mut body = markdown::LINK
             .replace_all(&p.doc.body, |captures: &Captures<'_>| {
@@ -371,16 +376,17 @@ pub fn repair_easy(
 pub fn run_nightly(
     brain: &Brain,
     adapters: &[&dyn SourceAdapter],
-    day: Option<NaiveDate>,
+    day: Option<Date>,
     policy: RepairPolicy,
 ) -> Result<Value> {
     brain.require_write()?;
     let day = match day {
         Some(day) => day,
         None => brain
-            .now()
-            .with_timezone(&brain.config()?.nightly_timezone)
-            .date_naive(),
+            .config()?
+            .nightly_timezone
+            .to_datetime(brain.now())
+            .date(),
     };
     let lock_path = brain.control.join("nightly.lock");
     fs::reject_symlink_chain(&lock_path, Path::new(&brain.control))?;

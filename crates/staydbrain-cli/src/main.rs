@@ -121,8 +121,8 @@ fn execute(args: Args) -> Result<Option<Value>> {
         Command::Init => unreachable!(),
         Command::Schedule => {
             let config = brain.config()?;
-            json!({"time":config.nightly_time.format("%H:%M").to_string(),"timezone":config.nightly_timezone_name,
-                "next_run":next_run(&config,brain.now())?.to_rfc3339()})
+            json!({"time":config.nightly_time.strftime("%H:%M").to_string(),"timezone":config.nightly_timezone_name,
+                "next_run":next_run(&config,brain.now())?.strftime("%Y-%m-%dT%H:%M:%S+00:00").to_string()})
         }
         Command::Nightly { fake } => {
             if fake {

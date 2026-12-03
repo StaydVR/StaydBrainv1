@@ -6,7 +6,7 @@ use crate::{
     obsidian, retrieval, security,
     wire::{self, Profile},
 };
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 use regex::Regex;
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -25,14 +25,14 @@ static SOURCE_NAME: LazyLock<Regex> =
 
 /// Sources for nondeterministic inputs. Implementations should provide fresh capture IDs.
 pub trait Runtime: Send + Sync {
-    fn now(&self) -> DateTime<Utc>;
+    fn now(&self) -> Timestamp;
     fn new_id(&self) -> Uuid;
 }
 
 struct SystemRuntime;
 impl Runtime for SystemRuntime {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now()
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
     }
     fn new_id(&self) -> Uuid {
         Uuid::new_v4()
@@ -130,11 +130,11 @@ impl Brain {
     pub fn root(&self) -> &Path {
         &self.root
     }
-    pub fn now(&self) -> DateTime<Utc> {
+    pub fn now(&self) -> Timestamp {
         self.runtime.now()
     }
     pub(crate) fn stamp(&self) -> String {
-        self.now().to_rfc3339_opts(SecondsFormat::Secs, true)
+        self.now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
     }
 
     pub fn init(root: impl AsRef<Path>) -> Result<Self> {
@@ -177,7 +177,7 @@ impl Brain {
             }
         }
         obsidian::initialize(&brain.root)?;
-        db::connect(&brain.db_path, true)?;
+        brain.database(true)?;
         Ok(brain)
     }
 
@@ -210,37 +210,65 @@ impl Brain {
         fs::lock_directory(&self.control)
     }
 
-    pub(crate) fn database(&self, initialize: bool) -> Result<Connection> {
+    pub(crate) fn database(&self, initialize: bool) -> Result<db::IndexConnection> {
         fs::reject_symlink_chain(&self.db_path, &self.root)?;
-        if self.read_only {
-            let conn = db::open(&self.db_path, true)?;
-            conn.execute_batch("PRAGMA query_only=ON;")?;
-            Ok(conn)
-        } else {
-            db::connect(&self.db_path, initialize)
+        db::open_index(&self.db_path, initialize, self.read_only)
+    }
+
+    fn quarantine(&self, digest: &str, error: &Error) -> Result<()> {
+        if !self.read_only {
+            let target = self
+                .control
+                .join("quarantine")
+                .join(format!("{digest}.json"));
+            fs::reject_symlink_chain(&target, &self.control)?;
+            fs::atomic_write(
+                &target,
+                wire::pretty_line(&json!({"sha256":digest,"reasons":error.reasons})),
+                0o600,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn scan_with_limit(&self, bytes: &[u8], limit: usize) -> Result<String> {
+        match security::scan(bytes, limit) {
+            Ok(result) => Ok(result.digest),
+            Err(error) => {
+                self.quarantine(&fs::sha256(bytes), &error)?;
+                Err(error)
+            }
         }
     }
 
     pub(crate) fn scan(&self, bytes: &[u8]) -> Result<String> {
-        match security::scan(bytes, self.config()?.max_ingest_bytes) {
-            Ok(result) => Ok(result.digest),
-            Err(error) => {
-                if !self.read_only {
-                    let digest = fs::sha256(bytes);
-                    let target = self
-                        .control
-                        .join("quarantine")
-                        .join(format!("{digest}.json"));
-                    fs::reject_symlink_chain(&target, &self.control)?;
-                    fs::atomic_write(
-                        &target,
-                        wire::pretty_line(&json!({"sha256":digest,"reasons":error.reasons})),
-                        0o600,
-                    )?;
-                }
-                Err(error)
-            }
+        self.scan_with_limit(bytes, self.config()?.max_ingest_bytes)
+    }
+
+    fn read_scanned(&self, path: &Path, limit: usize) -> Result<(Vec<u8>, String)> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+
+        let mut file = fs::open_read(path)?;
+        let mut bytes = Vec::new();
+        (&mut file).take(limit as u64).read_to_end(&mut bytes)?;
+        let mut buffer = [0; 32 * 1024];
+        let mut size = file.read(&mut buffer)?;
+        if size == 0 {
+            let digest = self.scan_with_limit(&bytes, limit)?;
+            return Ok((bytes, digest));
         }
+        // Oversized bytes never enter the parser or get retained. Read through
+        // to EOF in fixed blocks solely to record the full input digest.
+        let mut hash = Sha256::new();
+        hash.update(bytes);
+        while size != 0 {
+            hash.update(&buffer[..size]);
+            size = file.read(&mut buffer)?;
+        }
+        let error = Error::security("max_bytes_exceeded");
+        self.quarantine(&format!("{:x}", hash.finalize()), &error)?;
+        Err(error)
     }
 
     pub fn remember(
@@ -299,7 +327,7 @@ impl Brain {
 
     pub(crate) fn audit(&self, action: &str, hash: &str, detail: Value) -> Result<()> {
         let entry = audit::append(&self.control, &self.stamp(), action, hash, detail)?;
-        insert_audit(&self.database(true)?, &entry)
+        insert_audit(&*self.database(true)?, &entry)
     }
 
     pub fn register_source(&self, name: &str, source_root: &Path, tier: &str) -> Result<Value> {
@@ -307,9 +335,7 @@ impl Brain {
         if !matches!(tier, "tracked" | "cache") || !SOURCE_NAME.is_match(name) {
             return Err(Error::validation("invalid source name or tier"));
         }
-        if source_root.is_symlink() {
-            return Err(Error::security("symlink"));
-        }
+        fs::reject_source_symlinks(source_root)?;
         let path = source_root.canonicalize()?;
         let allowed = self.config()?.allowlisted_roots;
         let base = allowed
@@ -338,8 +364,7 @@ impl Brain {
         let dir = Path::new(info["root"].as_str().unwrap());
         let path = dir.join(&relative);
         fs::reject_symlink_chain(&path, Path::new("/"))?;
-        let data = fs::read(&path)?;
-        let digest = self.scan(&data)?;
+        let (data, digest) = self.read_scanned(&path, self.config()?.max_ingest_bytes)?;
         let doc = markdown::parse(fs::utf8(&data)?)?;
         let tier = info["tier"].as_str().unwrap();
         let base = if tier == "tracked" {
@@ -386,7 +411,13 @@ impl Brain {
                 if entry.path().extension().is_some_and(|v| v == "md") {
                     fs::reject_symlink_chain(entry.path(), &self.root)?;
                     if entry.file_type().is_file() {
-                        if entry.path().to_str().is_none() {
+                        if entry
+                            .path()
+                            .strip_prefix(&self.root)
+                            .unwrap()
+                            .to_str()
+                            .is_none()
+                        {
                             return Err(Error::security("unsafe_path"));
                         }
                         paths.push(entry.into_path());
@@ -403,9 +434,13 @@ impl Brain {
         let mut ids = HashSet::new();
         let mut slugs = HashSet::new();
         let mut result = Vec::new();
-        for (path, tier) in self.documents()? {
-            let data = fs::read(&path)?;
-            let digest = self.scan(&data)?;
+        let documents = self.documents()?;
+        if documents.is_empty() {
+            return Ok(result);
+        }
+        let limit = self.config()?.max_ingest_bytes;
+        for (path, tier) in documents {
+            let (data, digest) = self.read_scanned(&path, limit)?;
             let doc = markdown::parse(fs::utf8(&data)?)?;
             if !ids.insert(doc.field("id").to_owned())
                 || !slugs.insert(doc.field("slug").to_owned())
@@ -509,51 +544,24 @@ impl Brain {
     }
 
     pub(crate) fn sync_locked(&self, rebuild: bool) -> Result<Value> {
-        let parsed = self.parsed()?;
-        let replacement = self.control.join("index.sqlite3.new");
-        fs::reject_symlink_chain(&replacement, &self.root)?;
-        let deleted = if rebuild {
-            let mut sidecars = Vec::new();
-            for base in [&replacement, &self.db_path] {
-                for suffix in ["-wal", "-shm", "-journal"] {
-                    let candidate = PathBuf::from(format!("{}{suffix}", base.display()));
-                    fs::reject_symlink_chain(&candidate, &self.root)?;
-                    sidecars.push(candidate);
-                }
-            }
-            if replacement.exists() {
-                std::fs::remove_file(&replacement)?;
-                fs::sync_dir(&self.control)?;
-            }
-            let build = (|| -> Result<()> {
-                let mut conn = db::connect(&replacement, true)?;
-                self.populate(&mut conn, &parsed, true)?;
-                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
-                drop(conn);
-                fs::open_read(&replacement)?.sync_all()?;
-                fs::reject_symlink_chain(&self.db_path, &self.root)?;
-                std::fs::rename(&replacement, &self.db_path)?;
-                for sidecar in sidecars {
-                    if sidecar.exists() {
-                        std::fs::remove_file(sidecar)?;
-                    }
-                }
-                fs::sync_dir(&self.control)
-            })();
-            if build.is_err() && replacement.exists() {
-                std::fs::remove_file(&replacement)?;
-                fs::sync_dir(&self.control)?;
-            }
-            build?;
-            0
+        let (indexed, deleted) = if rebuild {
+            let indexed = db::rebuild(&self.db_path, |conn| {
+                let parsed = self.parsed()?;
+                self.populate(conn, &parsed, true)?;
+                Ok(parsed.len())
+            })?;
+            (indexed, 0)
         } else {
+            let parsed = self.parsed()?;
             let mut conn = self.database(true)?;
             self.populate(&mut conn, &parsed, false)?;
-            conn.query_row("SELECT count(*) FROM pages WHERE deleted=1", [], |r| {
-                r.get::<_, i64>(0)
-            })?
+            let deleted =
+                conn.query_row("SELECT count(*) FROM pages WHERE deleted=1", [], |r| {
+                    r.get::<_, i64>(0)
+                })?;
+            (parsed.len(), deleted)
         };
-        Ok(json!({"indexed":parsed.len(),"deleted":deleted}))
+        Ok(json!({"indexed":indexed,"deleted":deleted}))
     }
 
     pub fn rebuild(&self) -> Result<Value> {

@@ -21,7 +21,9 @@ benchmark:
 native:
 	$(CARGO) fmt --all --check
 	$(CARGO) clippy --locked --workspace --all-targets -- -D warnings
-	STAYDBRAIN_TEST_PYTHON="$(abspath $(shell command -v "$(PYTHON)"))" $(CARGO) test --locked --workspace
+	$(CARGO) test --locked --workspace
+	STAYDBRAIN_TEST_PYTHON="$(abspath $(shell command -v "$(PYTHON)"))" $(CARGO) test --locked -p staydbrain-core --test engine -- --ignored
+	$(CARGO) build --locked --workspace --examples
 	$(CARGO) build --locked --workspace
 	$(PYTHON) scripts/rust_differential.py "$(NATIVE)"
 	PYTHONPATH=src:tests STAYDBRAIN_TEST_BINARY="$(NATIVE)" $(PYTHON) -m unittest discover -s tests/native -v

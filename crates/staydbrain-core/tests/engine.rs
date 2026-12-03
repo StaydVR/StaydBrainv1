@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date};
 use serde_json::{Value, json};
 use staydbrain_core::{
     Brain, CaptureOptions, FakeOpsAdapter, Meeting, RepairPolicy, Result, Runtime, Snapshot,
@@ -15,12 +15,12 @@ use std::{
 use uuid::Uuid;
 
 struct Fixed {
-    instant: DateTime<Utc>,
+    instant: Timestamp,
     count: AtomicUsize,
 }
 
 impl Runtime for Fixed {
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Timestamp {
         self.instant
     }
     fn new_id(&self) -> Uuid {
@@ -45,7 +45,7 @@ fn fixture() -> (tempfile::TempDir, Brain) {
     (temp, brain)
 }
 
-fn date(d: &str) -> NaiveDate {
+fn date(d: &str) -> Date {
     d.parse().unwrap()
 }
 fn text(brain: &Brain, rel: &str) -> String {
@@ -271,7 +271,7 @@ fn schedule_dst_gap_fold_and_exact_instant() {
     let check = |config: &_, now: &str, expected: &str| {
         assert_eq!(
             next_run(config, now.parse().unwrap()).unwrap(),
-            expected.parse::<DateTime<Utc>>().unwrap()
+            expected.parse::<Timestamp>().unwrap()
         );
     };
     check(&config, "2026-11-15T00:00:00Z", "2026-11-15T09:00:00Z");
@@ -284,7 +284,7 @@ fn schedule_dst_gap_fold_and_exact_instant() {
 
 struct Adapter(Snapshot);
 impl SourceAdapter for Adapter {
-    fn collect(&self, _: NaiveDate) -> Result<Snapshot> {
+    fn collect(&self, _: Date) -> Result<Snapshot> {
         Ok(self.0.clone())
     }
 }
@@ -664,12 +664,11 @@ fn audit_symlink_is_rejected_before_write() {
 }
 
 #[test]
+#[ignore = "requires the Python oracle; make verify runs this test explicitly"]
 fn deterministic_python_sequence_matches_rust_operations_and_canonical_bytes() {
     use std::process::Command;
-    let Ok(python) = std::env::var("STAYDBRAIN_TEST_PYTHON") else {
-        // Cargo alone remains usable without a Python install. make verify supplies the oracle.
-        return;
-    };
+    let python = std::env::var("STAYDBRAIN_TEST_PYTHON")
+        .expect("run make verify or set STAYDBRAIN_TEST_PYTHON");
     let project = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -803,5 +802,253 @@ fn deterministic_python_sequence_matches_rust_operations_and_canonical_bytes() {
             })
             .collect();
         assert_eq!(snapshots[0], snapshots[1], "logical rows in {name}");
+    }
+}
+
+#[test]
+fn rebuild_waits_for_a_sqlite_reader_transaction() {
+    let (_dir, brain) = fixture();
+    let note = remember(&brain, "Reader fixture", "Old generation evidence.");
+    let path = brain.root().join(".agent-brain/index.sqlite3");
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN;").unwrap();
+    let read = || {
+        reader
+            .query_row(
+                "SELECT body FROM pages WHERE slug='reader-fixture'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    assert!(read().contains("Old generation"));
+    let note = brain
+        .root()
+        .join("brain")
+        .join(note["path"].as_str().unwrap());
+    fs::atomic_write(
+        &note,
+        fs::read_text(&note)
+            .unwrap()
+            .replace("Old generation", "New generation"),
+        0o600,
+    )
+    .unwrap();
+
+    let (send, receive) = std::sync::mpsc::channel();
+    let cloned = brain.clone();
+    let worker = std::thread::spawn(move || send.send(cloned.rebuild()).unwrap());
+    assert!(matches!(
+        receive.recv_timeout(std::time::Duration::from_millis(150)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(read().contains("Old generation"));
+    reader.execute_batch("COMMIT;").unwrap();
+    drop(reader);
+    assert!(
+        receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .is_ok()
+    );
+    worker.join().unwrap();
+    assert!(
+        brain.entity("reader-fixture").unwrap()["body"]
+            .as_str()
+            .unwrap()
+            .contains("New generation")
+    );
+}
+
+#[cfg(target_os = "linux")] // APFS rejects an on-disk non-UTF-8 name.
+#[test]
+fn non_utf8_vault_rebuild_leaves_replacement_character_sibling_alone() {
+    use std::os::unix::ffi::OsStringExt;
+    let parent = tempfile::tempdir().unwrap();
+    let odd = parent
+        .path()
+        .join(std::ffi::OsString::from_vec(b"vault-\xff".to_vec()));
+    let sibling = parent.path().join("vault-�");
+    let brain = Brain::init(&odd).unwrap();
+    remember(&brain, "First fixture", "Old canonical text.");
+    let other = Brain::init(&sibling).unwrap();
+    let db = other.root().join(".agent-brain/index.sqlite3");
+    std::fs::write(db.with_file_name("index.sqlite3-wal"), b"sibling wal").unwrap();
+    std::fs::write(
+        db.with_file_name("index.sqlite3.new-shm"),
+        b"sibling staging",
+    )
+    .unwrap();
+    brain.rebuild().unwrap();
+    assert_eq!(
+        std::fs::read(db.with_file_name("index.sqlite3-wal")).unwrap(),
+        b"sibling wal"
+    );
+    assert_eq!(
+        std::fs::read(db.with_file_name("index.sqlite3.new-shm")).unwrap(),
+        b"sibling staging"
+    );
+    assert_eq!(
+        brain.entity("first-fixture").unwrap()["title"],
+        "First fixture"
+    );
+}
+
+#[test]
+fn oversized_ingest_and_sync_quarantine_full_stream_digest() {
+    let (_dir, brain) = fixture();
+    let source = brain.root().join("source");
+    std::fs::create_dir(&source).unwrap();
+    let toml = format!(
+        "max_ingest_bytes = 4096\nallowlisted_roots = [{}]\n",
+        json!(source)
+    );
+    let control = brain.root().join(".agent-brain");
+    fs::atomic_write(&control.join("config.toml"), toml, 0o600).unwrap();
+    brain
+        .register_source("fixture", &source, "tracked")
+        .unwrap();
+    let path = source.join("oversized.md");
+    let bytes = format!(
+        "{}Tail beyond the first read.\n",
+        "synthetic text\n".repeat(10_000)
+    );
+    let digest = fs::sha256(&bytes);
+    fs::atomic_write(&path, &bytes, 0o600).unwrap();
+    assert_eq!(
+        brain.ingest("fixture", "oversized.md").unwrap_err().reasons,
+        ["max_bytes_exceeded"]
+    );
+    assert!(
+        !brain
+            .root()
+            .join("brain/sources/fixture/oversized.md")
+            .exists()
+    );
+    let canonical = brain.root().join("brain/pages/oversized.md");
+    fs::atomic_write(&canonical, &bytes, 0o600).unwrap();
+    assert_eq!(
+        brain.sync(false).unwrap_err().reasons,
+        ["max_bytes_exceeded"]
+    );
+    assert_eq!(fs::sha256(std::fs::read(&canonical).unwrap()), digest);
+    assert_eq!(
+        brain.quarantine_list().unwrap(),
+        json!([{"sha256":digest,"reasons":["max_bytes_exceeded"]}])
+    );
+}
+
+#[test]
+fn source_allowlist_normalizes_dotdot_without_hiding_symlinks() {
+    let (_dir, brain) = fixture();
+    let root = brain.root().join("imports");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::create_dir_all(root.join("dir/inside")).unwrap();
+    std::os::unix::fs::symlink(root.join("dir"), root.join("alias")).unwrap();
+    let config = brain.root().join(".agent-brain/config.toml");
+    let allow = |relative| {
+        fs::atomic_write(
+            &config,
+            format!("allowlisted_roots = [{}]\n", json!(root.join(relative))),
+            0o600,
+        )
+        .unwrap()
+    };
+    allow("sub/../dir");
+    assert_eq!(
+        brain.config().unwrap().allowlisted_roots,
+        [root.join("dir")]
+    );
+    assert!(
+        brain
+            .register_source("safe", &root.join("sub/../dir/inside"), "tracked")
+            .is_ok()
+    );
+    assert_eq!(
+        brain
+            .register_source("unsafe", &root.join("alias/../dir/inside"), "tracked")
+            .unwrap_err()
+            .reasons,
+        ["symlink"]
+    );
+    allow("alias/../dir");
+    assert_eq!(brain.config().unwrap_err().reasons, ["symlink"]);
+}
+
+#[test]
+fn rust_dream_contenders_serialize_stale_pid_takeover() {
+    let (_dir, brain) = fixture();
+    let path = brain.root().join(".agent-brain/dream.lock");
+    std::fs::write(&path, "2147483647").unwrap();
+    let enter = Arc::new(std::sync::Barrier::new(9));
+    let release = Arc::new(std::sync::Barrier::new(9));
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (enter, release, path) = (&enter, &release, &path);
+                scope.spawn(move || {
+                    enter.wait();
+                    let result = staydbrain_core::dream::DreamLock::acquire(path);
+                    release.wait();
+                    result.is_ok()
+                })
+            })
+            .collect();
+        enter.wait();
+        release.wait();
+        assert_eq!(
+            handles
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .filter(|won| *won)
+                .count(),
+            1
+        );
+    });
+    assert!(!path.exists());
+}
+
+#[test]
+fn audit_crash_after_append_still_fails_closed() {
+    let (_dir, brain) = fixture();
+    remember(&brain, "Audit fixture", "Memory evidence.");
+    let control = brain.root().join(".agent-brain");
+    let head = control.join("state/audit-head.json");
+    let original_head = fs::read(&head).unwrap();
+    let appended = audit::append(
+        &control,
+        "2026-11-16T00:30:00Z",
+        "test",
+        "digest",
+        json!({}),
+    )
+    .unwrap();
+    // Recreate the original crash window: log on disk, previous durable head.
+    fs::atomic_write(&head, &original_head, 0o600).unwrap();
+    let log = fs::read(&control.join("audit.jsonl")).unwrap();
+    let err = audit::verify(&control).unwrap_err();
+    assert_eq!(err.message, "audit truncation or head tampering detected");
+    assert!(
+        audit::append(
+            &control,
+            "2026-11-16T00:30:00Z",
+            "test",
+            "digest",
+            json!({})
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&control.join("audit.jsonl")).unwrap(), log);
+    assert_eq!(fs::read(&head).unwrap(), original_head);
+    assert_eq!(appended["seq"], 2);
+}
+
+#[test]
+fn shared_front_matter_accepts_hour_only_timestamps() {
+    let fixture = include_str!("../../../tests/fixtures/reduced-iso-time.md");
+    let parsed = markdown::parse(fixture).unwrap();
+    let expected: Timestamp = "2026-12-03T04:00:00Z".parse().unwrap();
+    for field in ["created", "updated"] {
+        assert_eq!(markdown::timestamp(parsed.field(field)), Some(expected));
     }
 }

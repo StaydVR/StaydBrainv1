@@ -1,5 +1,9 @@
 use crate::{Error, Result};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use jiff::{
+    Timestamp,
+    civil::{Date, DateTime},
+    tz::Offset,
+};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
@@ -102,56 +106,49 @@ pub(crate) fn lines(text: &str) -> Vec<&str> {
     result
 }
 
-pub fn timestamp(value: &str) -> Option<DateTime<Utc>> {
-    let value = value.replace('Z', "+00:00").replace(',', ".");
-    let date_end = if value.as_bytes().get(4) == Some(&b'-') {
-        10
+pub fn timestamp(value: &str) -> Option<Timestamp> {
+    let value = value.replace(',', ".");
+    // Python accepts a date alone and any single character separating date and time.
+    let date_lengths = if value.as_bytes().get(4) == Some(&b'-') {
+        [10, 8]
     } else {
-        8
+        [8, 7]
     };
-    let normalized = if value.len() > date_end && value.is_char_boundary(date_end) {
-        let (date, rest) = value.split_at(date_end);
-        let separator = rest.chars().next().unwrap().len_utf8();
-        format!("{date}T{}", &rest[separator..])
-    } else {
-        value
-    };
-    DateTime::parse_from_rfc3339(&normalized)
-        .ok()
-        .map(|time| time.to_utc())
-        .or_else(|| {
-            [
-                "%Y-%m-%dT%H:%M:%S%.f%z",
-                "%Y%m%dT%H%M%S%.f%z",
-                "%Y-%m-%dT%H:%M%z",
-                "%Y-%m-%dT%H:%M:%S%.f%:z",
-            ]
-            .iter()
-            .find_map(|fmt| {
-                DateTime::parse_from_str(&normalized, fmt)
-                    .ok()
-                    .map(|t| t.to_utc())
-            })
-        })
-        .or_else(|| {
-            ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M", "%Y%m%dT%H%M%S%.f"]
-                .iter()
-                .find_map(|fmt| {
-                    NaiveDateTime::parse_from_str(&normalized, fmt)
-                        .ok()
-                        .map(|t| t.and_utc())
-                })
-        })
-        .or_else(|| {
-            ["%Y-%m-%d", "%Y%m%d", "%G-W%V-%u", "%GW%V%u"]
-                .iter()
-                .find_map(|fmt| {
-                    NaiveDate::parse_from_str(&normalized, fmt)
-                        .ok()
-                        .and_then(|date| date.and_hms_opt(0, 0, 0))
-                        .map(|t| t.and_utc())
-                })
-        })
+    for end in date_lengths {
+        let Some(date_text) = value.get(..end) else {
+            continue;
+        };
+        let date = date_text.parse::<Date>().ok().or_else(|| {
+            let (format, default) = match (end, date_text.contains('-')) {
+                (10, true) => ("%G-W%V-%u", ""),
+                (8, true) => ("%G-W%V-%u", "-1"),
+                (8, false) => ("%GW%V%u", ""),
+                _ => ("%GW%V%u", "1"),
+            };
+            Date::strptime(format, format!("{date_text}{default}")).ok()
+        });
+        let Some(date) = date.filter(|date| date.year() > 0) else {
+            continue;
+        };
+        if end == value.len() {
+            return Offset::UTC.to_timestamp(date.at(0, 0, 0, 0)).ok();
+        }
+        let rest = &value[end..];
+        let time = &rest[rest.chars().next()?.len_utf8()..];
+        if time.is_empty() || !time.as_bytes()[0].is_ascii_digit() {
+            continue;
+        }
+        let normalized = format!("{date}T{time}");
+        if let Ok(stamp) = normalized.parse::<Timestamp>() {
+            return Some(stamp);
+        }
+        if !time.contains(['+', '-', 'z', 'Z', '['])
+            && let Ok(civil) = normalized.parse::<DateTime>()
+        {
+            return Offset::UTC.to_timestamp(civil).ok();
+        }
+    }
+    None
 }
 
 fn scalar(raw: &str) -> Result<&str> {

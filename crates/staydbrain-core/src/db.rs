@@ -1,6 +1,12 @@
-use crate::{Result, fs};
+use crate::{Error, Result, fs};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, limits::Limit};
-use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use std::{
+    fs::File,
+    ops::{Deref, DerefMut},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 const SCHEMA: &str = include_str!("schema.sql");
 const CHUNK_COLUMNS: [&str; 7] = [
@@ -48,9 +54,7 @@ pub fn connect(path: &Path, initialize: bool) -> Result<Connection> {
 pub(crate) fn open(path: &Path, read_only: bool) -> Result<Connection> {
     let dir = fs::parent(path)?;
     for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(suffix);
-        fs::reject_symlink_chain(Path::new(&name), dir)?;
+        fs::reject_symlink_chain(&fs::suffixed(path, suffix), dir)?;
     }
     let flags = OpenFlags::SQLITE_OPEN_NOFOLLOW
         | if read_only {
@@ -76,4 +80,259 @@ pub(crate) fn open(path: &Path, read_only: bool) -> Result<Connection> {
     }
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;")?;
     Ok(conn)
+}
+
+const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// Keep the shared generation guard until SQLite has closed the connection.
+pub(crate) struct IndexConnection {
+    conn: Connection,
+    _generation: File,
+}
+
+impl Deref for IndexConnection {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl DerefMut for IndexConnection {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+}
+
+pub(crate) fn open_index(
+    path: &Path,
+    initialize: bool,
+    read_only: bool,
+) -> Result<IndexConnection> {
+    let guard = fs::lock_directory_shared(&fs::parent(path)?.join("state"))?;
+    let conn = if read_only {
+        let conn = open(path, true)?;
+        conn.execute_batch("PRAGMA query_only=ON;")?;
+        conn
+    } else {
+        connect(path, initialize)?
+    };
+    Ok(IndexConnection {
+        conn,
+        _generation: guard,
+    })
+}
+
+fn clean(path: &Path, include_db: bool) -> Result<()> {
+    let mut result = Ok(());
+    for suffix in SIDECARS {
+        result = result.and(fs::unlink(&fs::suffixed(path, suffix)));
+    }
+    if include_db {
+        result = result.and(fs::unlink(path));
+    }
+    result.and(fs::sync_dir(fs::parent(path)?))
+}
+
+pub(crate) fn rebuild<T>(
+    path: &Path,
+    populate: impl FnOnce(&mut Connection) -> Result<T>,
+) -> Result<T> {
+    let replacement = fs::suffixed(path, ".new");
+    clean(&replacement, true)?;
+    let result = (|| {
+        let mut conn = connect(&replacement, true)?;
+        let result = populate(&mut conn)?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
+        drop(conn);
+        fs::open_read(&replacement)?.sync_all()?;
+        clean(&replacement, false)?;
+        replace(path, &replacement, |from, to| {
+            Ok(std::fs::rename(from, to)?)
+        })?;
+        Ok(result)
+    })();
+    let cleanup = clean(&replacement, true);
+    result.and_then(|value| cleanup.map(|()| value))
+}
+
+fn quiesce(conn: &Connection) -> rusqlite::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let result: rusqlite::Result<bool> = (|| {
+            let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+            if mode != "delete" {
+                return Ok(false);
+            }
+            conn.execute_batch("BEGIN EXCLUSIVE;")?;
+            let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+            if mode == "delete" {
+                return Ok(true);
+            }
+            conn.execute_batch("ROLLBACK;")?;
+            Ok(false)
+        })();
+        match result {
+            Ok(true) => return Ok(()),
+            Err(ref error)
+                if !matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                return result.map(|_| ());
+            }
+            _ if Instant::now() >= deadline => {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some("index is busy during rebuild".into()),
+                ));
+            }
+            _ => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+fn replace(
+    path: &Path,
+    replacement: &Path,
+    publish: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Result<()> {
+    let dir = fs::parent(path)?;
+    let _exclusive = fs::lock_directory(&dir.join("state"))?;
+    let result = (|| {
+        fs::reject_symlink_chain(path, dir)?;
+        // The native guard blocks new native opens. SQLite's rollback-journal
+        // exclusive lock also drains readers using the Python connection API.
+        let _old = if path.exists() {
+            let conn = open(path, false)?;
+            match quiesce(&conn) {
+                Ok(()) => {
+                    clean(path, false)?;
+                    Some(conn)
+                }
+                // A standalone corrupt index can be discarded. Sidecars could
+                // hold recovery data; leave them intact if SQLite cannot open it.
+                Err(error)
+                    if matches!(
+                        error.sqlite_error_code(),
+                        Some(
+                            rusqlite::ErrorCode::NotADatabase
+                                | rusqlite::ErrorCode::DatabaseCorrupt
+                        )
+                    ) && SIDECARS
+                        .iter()
+                        .all(|suffix| !fs::suffixed(path, suffix).exists()) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            for suffix in SIDECARS {
+                if fs::suffixed(path, suffix).exists() {
+                    return Err(Error::validation(
+                        "index sidecars exist without their database",
+                    ));
+                }
+            }
+            None
+        };
+        // The old database is recoverable until this single atomic rename.
+        let installed = publish(replacement, path);
+        installed.and(fs::sync_dir(dir))
+    })();
+    result.and(fs::sync_dir(dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_index(path: &Path, generation: i64) {
+        let conn = connect(path, true).unwrap();
+        conn.execute_batch("CREATE TABLE generation(id INTEGER);")
+            .unwrap();
+        conn.execute("INSERT INTO generation VALUES (?)", [generation])
+            .unwrap();
+    }
+
+    fn generation(path: &Path) -> i64 {
+        let conn = open(path, true).unwrap();
+        conn.query_row("SELECT id FROM generation", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn replacement_recovers_before_and_after_atomic_rename() {
+        use std::process::{Command, exit};
+        if let Some(dir) = std::env::var_os("STAYDBRAIN_SWAP_TEST_DIR") {
+            let path = Path::new(&dir).join("index.sqlite3");
+            let replacement = fs::suffixed(&path, ".new");
+            replace(&path, &replacement, |from, to| {
+                if std::env::var_os("STAYDBRAIN_SWAP_TEST_AFTER").is_some() {
+                    std::fs::rename(from, to)?;
+                }
+                // Terminate without unwinding or running any cleanup.
+                exit(79);
+            })
+            .unwrap();
+            unreachable!();
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("state")).unwrap();
+        let path = root.join("index.sqlite3");
+        let next = fs::suffixed(&path, ".new");
+        write_index(&path, 1);
+        write_index(&next, 2);
+        open(&next, false)
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode=DELETE;")
+            .unwrap();
+        for update in [false, true] {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "db::tests::replacement_recovers_before_and_after_atomic_rename",
+                ])
+                .env("STAYDBRAIN_SWAP_TEST_DIR", &root)
+                .env_remove("STAYDBRAIN_SWAP_TEST_AFTER");
+            if update {
+                child.env("STAYDBRAIN_SWAP_TEST_AFTER", "1");
+            }
+            let interrupted = child.output().unwrap();
+            assert_eq!(
+                interrupted.status.code(),
+                Some(79),
+                "swap child did not reach boundary"
+            );
+            assert_eq!(generation(&path), if update { 2 } else { 1 });
+            assert!(
+                SIDECARS
+                    .iter()
+                    .all(|suffix| !fs::suffixed(&path, suffix).exists())
+            );
+        }
+        for suffix in SIDECARS {
+            std::fs::write(fs::suffixed(&next, suffix), b"interrupted staging").unwrap();
+        }
+        let failed: Result<()> = rebuild(&path, |_| Err(Error::validation("staging failed")));
+        assert!(failed.is_err());
+        assert!(!next.exists());
+        assert!(
+            SIDECARS
+                .iter()
+                .all(|suffix| !fs::suffixed(&next, suffix).exists())
+        );
+        assert_eq!(generation(&path), 2);
+        rebuild(&path, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE generation(id INTEGER); INSERT INTO generation VALUES(3);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(generation(&path), 3);
+    }
 }

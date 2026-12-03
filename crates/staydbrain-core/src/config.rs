@@ -1,6 +1,5 @@
 use crate::{Error, Result, fs, wire};
-use chrono::NaiveTime;
-use chrono_tz::Tz;
+use jiff::{civil::Time, tz::TimeZone};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -11,8 +10,8 @@ pub const DEFAULT_CONFIG: &str = include_str!("default-config.toml");
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub nightly_time: NaiveTime,
-    pub nightly_timezone: Tz,
+    pub nightly_time: Time,
+    pub nightly_timezone: TimeZone,
     pub nightly_timezone_name: String,
     pub max_ingest_bytes: usize,
     pub stale_after_days: i64,
@@ -82,17 +81,17 @@ impl Config {
                 .to_owned(),
         };
         let time = env_string("STAYDBRAIN_NIGHTLY_TIME", "nightly_time", "04:00");
-        let nightly_time = NaiveTime::parse_from_str(&time, "%H:%M")
+        let nightly_time = time
+            .parse::<Time>()
             .ok()
-            .filter(|parsed| parsed.format("%H:%M").to_string() == time)
+            .filter(|parsed| parsed.strftime("%H:%M").to_string() == time)
             .ok_or_else(|| Error::validation("invalid nightly time"))?;
         let nightly_timezone_name = env_string(
             "STAYDBRAIN_NIGHTLY_TIMEZONE",
             "nightly_timezone",
             "America/New_York",
         );
-        let nightly_timezone = nightly_timezone_name
-            .parse()
+        let nightly_timezone = TimeZone::get(&nightly_timezone_name)
             .map_err(|_| Error::validation("invalid nightly timezone"))?;
         let mut allowlisted_roots = Vec::new();
         if let Some(roots) = raw.get("allowlisted_roots") {
@@ -106,8 +105,8 @@ impl Config {
                         "allowlisted roots must be absolute non-symlink paths",
                     ));
                 }
-                fs::reject_symlink_chain(&candidate, Path::new("/"))?;
-                allowlisted_roots.push(candidate);
+                fs::reject_source_symlinks(&candidate)?;
+                allowlisted_roots.push(candidate.canonicalize()?);
             }
         }
         Ok(Self {

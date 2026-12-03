@@ -3,7 +3,7 @@ use crate::{
     retrieval::{self, BODY_BUDGET},
     wire::{self, Profile, round6},
 };
-use chrono::Duration;
+use jiff::SignedDuration;
 use rusqlite::{Connection, Row, params, params_from_iter, types::ValueRef};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -219,7 +219,7 @@ impl Brain {
     fn entity_row(&self, reference: &str) -> Result<Value> {
         self.require()?;
         rows(
-            &self.database(false)?,
+            &*self.database(false)?,
             "SELECT * FROM pages WHERE (id=? OR slug=?) AND deleted=0",
             params![reference, reference],
         )?
@@ -285,7 +285,8 @@ impl Brain {
     fn evidence(&self, query: &str, limit: usize) -> Result<Value> {
         let (results, analysis) = self.search_analysis(query, limit).map_err(query_error)?;
         let contradictions = self.contradictions(&results)?;
-        let cutoff = self.now() - Duration::days(self.config()?.stale_after_days);
+        let cutoff =
+            self.now() - SignedDuration::from_secs(self.config()?.stale_after_days * 86_400);
         let stale: Vec<_> = results
             .iter()
             .filter(|r| markdown::timestamp(string(r, "updated")).is_some_and(|t| t < cutoff))
@@ -423,7 +424,7 @@ impl Brain {
             return Err(Error::validation("invalid timestamp"));
         }
         let rows = rows(
-            &self.database(false)?,
+            &*self.database(false)?,
             "SELECT id,slug,title,updated,deleted,path,content_hash FROM pages WHERE updated>=? ORDER BY updated,id",
             [since],
         )?;

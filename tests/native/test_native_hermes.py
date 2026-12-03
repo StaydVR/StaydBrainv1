@@ -48,7 +48,8 @@ class NativeHermes(unittest.TestCase):
 
     def test_approved_capture_and_rollback(self):
         self.fixture.remember_fixture()
-        self.plugin.plugin.get_brain()._verify()
+        with self.plugin.plugin.get_brain()._verified_copy():
+            pass
         recall = self.plugin.tools.agent_brain_recall
         query = "What do we know about the synthetic launch cadence?"
         block = self.plugin.plugin.pre_llm_call(user_message=query)
@@ -111,3 +112,61 @@ class NativeHermes(unittest.TestCase):
             with patch.object(native, "TIMEOUT", 0.15):
                 self.assertEqual(json.loads(recall(request))["error"]["code"], "internal_error")
                 self.assertIsNone(self.plugin.plugin.pre_llm_call(user_message=query))
+
+    def test_exec_uses_verified_copy_after_selected_path_changes(self):
+        client = self.plugin.plugin.get_brain()
+        real_spawn = client._spawn
+        seen = []
+
+        def replace_then_spawn(executable, wire, write):
+            seen.append(executable)
+            self.assertNotEqual(executable, self.executable)
+            self.assertEqual(executable.stat().st_mode & 0o777, 0o500)
+            untrusted = self.executable.with_name("replacement")
+            untrusted.write_text("#!/bin/sh\nexit 41\n")
+            untrusted.chmod(0o700)
+            untrusted.replace(self.executable)
+            return real_spawn(executable, wire, write)
+
+        with patch.object(client, "_spawn", side_effect=replace_then_spawn):
+            self.assertEqual(client.status()["integrity"], "ok")
+        self.assertFalse(seen[0].exists())
+
+    def test_exited_child_is_not_signalled(self):
+        fake = self.fixture.base / "exits"
+        fake.write_text("#!/bin/sh\nexit 7\n")
+        fake.chmod(0o700)
+        self.select(fake)
+        client = self.plugin.plugin.get_brain()
+        native = sys.modules[type(client).__module__]
+        with (patch.object(native, "_exchange", return_value=b"{}\n"),
+              patch.object(native.os, "killpg") as killpg):
+            with self.assertRaises(native.NativeBackendError):
+                client.status()
+            killpg.assert_not_called()
+
+    def test_exchange_retries_would_block_on_both_pipes(self):
+        client = self.plugin.plugin.get_brain()
+        native = sys.modules[type(client).__module__]
+        real_read, real_write = os.read, os.write
+
+        def once(function):
+            called = False
+
+            def run(*args):
+                nonlocal called
+                if not called:
+                    called = True
+                    raise BlockingIOError()
+                return function(*args)
+            return run
+
+        with subprocess.Popen([sys.executable, "-c", "import sys; print(sys.stdin.readline().strip())"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            with patch.object(native, "os", wraps=os) as io:
+                io.read.side_effect = once(real_read)
+                io.write.side_effect = once(real_write)
+                self.assertEqual(native._exchange(child, b"{}\n", native.time.monotonic() + 5), b"{}\n")
+                self.assertGreaterEqual(io.read.call_count, 2)
+                self.assertGreaterEqual(io.write.call_count, 2)
+            self.assertEqual(child.wait(timeout=5), 0)

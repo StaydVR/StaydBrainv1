@@ -714,6 +714,12 @@ The native `serve` channel defaults to read-only. An explicit
 [Hermes plugin setup](integrations/hermes-plugin/README.md) describes
 executable pinning and rollback.
 
+The native engine accepts offset-free ISO front matter, including hour-only
+times. It interprets these timestamps as UTC for freshness comparisons.
+Python accepts the same front matter and can reject a later comparison
+between a naive value and an aware cutoff. An explicit offset gives both
+engines the same comparison semantics.
+
 Run `make verify` with Python 3.11+ and the pinned Rust toolchain to run
 both suites, the synthetic benchmark, and cross-language checks. For the
 static Linux build, install the `x86_64-unknown-linux-musl` Rust target

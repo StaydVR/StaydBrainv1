@@ -90,6 +90,16 @@ fn literal(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 
+// Python isdigit accepts Decimal and Digit, but excludes other Numeric characters.
+static DIGITS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+    r"^[\p{Nd}\u{b2}-\u{b3}\u{b9}\u{1369}-\u{1371}\u{19da}\u{2070}\u{2074}-\u{2079}",
+    r"\u{2080}-\u{2089}\u{2460}-\u{2468}\u{2474}-\u{247c}\u{2488}-\u{2490}\u{24ea}\u{24f5}-\u{24fd}",
+    r"\u{24ff}\u{2776}-\u{277e}\u{2780}-\u{2788}\u{278a}-\u{2792}\u{10a40}-\u{10a43}",
+    r"\u{10e60}-\u{10e68}\u{11052}-\u{1105a}\u{1f100}-\u{1f10a}]+$"
+)).unwrap()
+});
+
 pub(crate) fn analyze(conn: &Connection, query: &str) -> Result<(Vec<String>, Value)> {
     let original = terms(query, 32);
     let meaningful: Vec<_> = original
@@ -118,7 +128,7 @@ pub(crate) fn analyze(conn: &Connection, query: &str) -> Result<(Vec<String>, Va
         let len = value.chars().count();
         if len < 4
             || ["and", "match", "near", "not", "or"].contains(&value.as_str())
-            || value.chars().all(char::is_numeric)
+            || DIGITS.is_match(value)
             || lookup.query_row([literal(value)], |r| r.get::<_, bool>(0))?
         {
             continue;
@@ -429,6 +439,25 @@ pub(crate) fn retrieve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typo_recovery_excludes_only_python_digit_tokens() {
+        assert!(DIGITS.is_match("١٢٣٤"));
+        assert!(DIGITS.is_match("²²²²"));
+        assert!(!DIGITS.is_match("ⅳⅳⅳⅳ"));
+        assert!(!DIGITS.is_match("⅕⅖⅗⅘"));
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE chunks_fts USING fts5(body);
+            CREATE TABLE vocabulary(term TEXT,document_frequency INTEGER);
+            INSERT INTO vocabulary VALUES('ⅳⅳⅳⅴ',1),('²²²³',1);",
+        )
+        .unwrap();
+        let (_, roman) = analyze(&conn, "ⅣⅣⅣⅣ").unwrap();
+        let (_, digits) = analyze(&conn, "²²²²").unwrap();
+        assert_eq!(roman["corrected_terms"], json!({"ⅳⅳⅳⅳ":"ⅳⅳⅳⅴ"}));
+        assert_eq!(digits["corrected_terms"], json!({}));
+    }
 
     #[test]
     fn bm25_signal_is_higher_for_stronger_negative_scores() {

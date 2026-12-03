@@ -1,5 +1,5 @@
 use crate::{Brain, Error, Result, fs, markdown};
-use chrono::{Datelike, Timelike};
+use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -28,13 +28,18 @@ impl Brain {
             }
         }
         files.push(self.control.join("config.toml"));
-        files.sort();
+        files.sort_by(|left, right| {
+            left.strip_prefix(&self.root)
+                .unwrap()
+                .as_os_str()
+                .cmp(right.strip_prefix(&self.root).unwrap().as_os_str())
+        });
         let mut temp = tempfile::Builder::new()
             .prefix(".agent-brain-export-")
             .suffix(".zip")
             .tempfile_in(parent)?;
         let mut archive = ZipWriter::new(temp.as_file_mut());
-        let now = self.now().with_timezone(&chrono::Local);
+        let now = TimeZone::system().to_datetime(self.now());
         let stamp = zip::DateTime::from_date_and_time(
             now.year() as u16,
             now.month() as u8,
@@ -91,7 +96,7 @@ impl Brain {
                 return Err(Error::security("archive_duplicate_path"));
             }
             if !matches!(
-                file.unix_mode().unwrap_or(0) & 0o170000,
+                (file.external_attributes() >> 16) & 0o170000,
                 0 | 0o100000 | 0o040000
             ) {
                 return Err(Error::security("archive_unsafe_file_type"));

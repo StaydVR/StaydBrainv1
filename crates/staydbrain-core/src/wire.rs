@@ -110,6 +110,8 @@ pub(crate) fn pretty_line(value: &Value) -> String {
 }
 
 pub(crate) fn round6(n: f64) -> f64 {
+    // Format the original binary float directly. Scaling by 1e6 first can
+    // manufacture a tie by rounding the multiplication before the comparison.
     format!("{n:.6}").parse().unwrap()
 }
 
@@ -117,6 +119,26 @@ pub(crate) fn round6(n: f64) -> f64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn round6_matches_python_at_and_around_halfway_values() {
+        let cases: [(f64, [f64; 3]); 8] = [
+            (0.0078125, [0.007812, 0.007812, 0.007813]),
+            (0.0234375, [0.023437, 0.023438, 0.023438]),
+            (0.0000005, [0.0, 0.0, 0.000001]),
+            (1.2345675, [1.234567, 1.234568, 1.234568]),
+            (2.5555555, [2.555555, 2.555556, 2.555556]),
+            (0.9999995, [0.999999, 1.0, 1.0]),
+            (-0.0078125, [-0.007813, -0.007812, -0.007812]),
+            (-0.0000005, [-0.000001, -0.0, -0.0]),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(
+                [value.next_down(), value, value.next_up()].map(|n| round6(n).to_bits()),
+                expected.map(f64::to_bits)
+            );
+        }
+    }
 
     #[test]
     fn python_json_profiles() {

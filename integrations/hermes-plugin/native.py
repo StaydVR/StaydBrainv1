@@ -10,9 +10,11 @@ import selectors
 import signal
 import stat
 import subprocess
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .plugin import PluginConfigError, PluginValidationError
 
@@ -40,7 +42,14 @@ class NativeBrain:
         self.executable = executable
         self.expected_digest = expected_digest
 
-    def _verify(self) -> None:
+    @contextmanager
+    def _verified_copy(self) -> Iterator[Path]:
+        with tempfile.TemporaryDirectory(prefix="staydbrain-native-") as directory:
+            verified = Path(directory).resolve() / "staydbrain"
+            self._copy_and_verify(verified)
+            yield verified
+
+    def _copy_and_verify(self, verified: Path) -> None:
         try:
             path = self.executable
             if not path.is_absolute() or path.resolve(strict=True) != path:
@@ -51,7 +60,8 @@ class NativeBrain:
                 if (info.st_uid not in {0, os.getuid()}
                         or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)):
                     raise PluginConfigError("Rust executable directory is unsafe")
-            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+            with (os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle,
+                  verified.open("xb") as target):
                 info = os.fstat(handle.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
                         or info.st_uid not in {0, os.getuid()} or not os.access(path, os.X_OK)
@@ -64,8 +74,10 @@ class NativeBrain:
                     if remaining < 0:
                         raise PluginConfigError("Rust executable is too large")
                     digest.update(chunk)
+                    target.write(chunk)
                 if not hmac.compare_digest(digest.hexdigest(), self.expected_digest):
                     raise PluginConfigError("Rust executable digest does not match")
+            verified.chmod(0o500)
         except (OSError, RuntimeError, ValueError) as exc:
             if isinstance(exc, PluginConfigError):
                 raise
@@ -75,27 +87,9 @@ class NativeBrain:
         wire = (json.dumps({"id": 1, "verb": verb, "args": args}, ensure_ascii=True) + "\n").encode()
         if len(wire) > MAX_INPUT:
             raise PluginValidationError("Native request is too large")
-        self._verify()
-        argv = [str(self.executable), "--root", str(self.root), "serve"]
-        if write:
-            argv.append("--allow-write")
-        deadline = time.monotonic() + TIMEOUT
+        with self._verified_copy() as executable:
+            body = self._spawn(executable, wire, write)
         try:
-            with subprocess.Popen(
-                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                start_new_session=True, env={"PATH": os.defpath, "TZ": os.environ.get("TZ", "UTC")},
-            ) as child:
-                try:
-                    body = _exchange(child, wire, deadline)
-                    if child.wait(timeout=max(0, deadline - time.monotonic())) != 0:
-                        raise NativeBackendError("Native process did not exit successfully")
-                except BaseException:
-                    try:
-                        os.killpg(child.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    child.wait()
-                    raise
             response = json.loads(body)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise NativeBackendError("Native transport failed") from exc
@@ -114,6 +108,32 @@ class NativeBrain:
         if error_type == "ValidationError":
             raise ValidationError("Native validation failed")
         raise NativeBackendError("Native operation failed")
+
+    def _spawn(self, executable: Path, wire: bytes, write: bool) -> bytes:
+        argv = [str(executable), "--root", str(self.root), "serve"]
+        if write:
+            argv.append("--allow-write")
+        deadline = time.monotonic() + TIMEOUT
+        try:
+            with subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True, env={"PATH": os.defpath, "TZ": os.environ.get("TZ", "UTC")},
+            ) as child:
+                try:
+                    body = _exchange(child, wire, deadline)
+                    if child.wait(timeout=max(0, deadline - time.monotonic())) != 0:
+                        raise NativeBackendError("Native process did not exit successfully")
+                    return body
+                except BaseException:
+                    if child.poll() is None:
+                        try:
+                            os.killpg(child.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        child.wait()
+                    raise
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise NativeBackendError("Native transport failed") from exc
 
     def search(self, query: str, limit: int = 10) -> list:
         return self._call("recall", {"query": query, "limit": limit}, list)
@@ -162,12 +182,19 @@ def _exchange(child: subprocess.Popen, wire: bytes, deadline: float) -> bytes:
                 raise NativeBackendError("Native transport timed out")
             for key, _ in selector.select(remaining):
                 if key.fileobj is child.stdin:
-                    pending = pending[os.write(key.fd, pending):]
+                    try:
+                        written = os.write(key.fd, pending)
+                    except BlockingIOError:
+                        continue
+                    pending = pending[written:]
                     if not pending:
                         selector.unregister(key.fileobj)
                         child.stdin.close()
                 else:
-                    data = os.read(key.fd, 65_536)
+                    try:
+                        data = os.read(key.fd, 65_536)
+                    except BlockingIOError:
+                        continue
                     if not data:
                         selector.unregister(key.fileobj)
                     elif len(output) + len(data) > MAX_OUTPUT:

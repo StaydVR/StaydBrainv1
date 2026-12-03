@@ -8,6 +8,13 @@ use std::path::Path;
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 pub fn verify(control: &Path) -> Result<Value> {
+    let lock = control.join("audit.lock");
+    fs::reject_symlink_chain(&lock, control)?;
+    let _reader = fs::lock_shared(&lock)?;
+    verify_locked(control)
+}
+
+fn verify_locked(control: &Path) -> Result<Value> {
     let log_path = control.join("audit.jsonl");
     let head_path = control.join("state/audit-head.json");
     for path in [&log_path, &head_path] {
@@ -72,7 +79,7 @@ pub fn append(
     let lock = control.join("audit.lock");
     fs::reject_symlink_chain(&lock, control)?;
     let _lock = fs::lock(&lock)?;
-    let state = verify(control)?;
+    let state = verify_locked(control)?;
     let mut entry = json!({"seq":state["entries"].as_array().unwrap().len()+1,
         "at":at,"action":action,"object_hash":object_hash,"detail":detail,"prev_hash":state["head"]});
     entry["event_hash"] = json!(fs::sha256(wire::encode(&entry, Profile::Compact)));

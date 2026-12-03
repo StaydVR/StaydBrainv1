@@ -86,6 +86,30 @@ pub fn reject_symlink_chain(path: &Path, stop: &Path) -> Result<()> {
     Err(Error::security("path_outside_allowlist"))
 }
 
+/// Check the path before canonicalization, including ancestors erased by "..".
+pub(crate) fn reject_source_symlinks(path: &Path) -> Result<()> {
+    for node in std::path::absolute(path)?.ancestors() {
+        if node.is_symlink() {
+            return Err(Error::security("symlink"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    name.into()
+}
+
+pub(crate) fn unlink(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn sync_dir(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
     Ok(())
@@ -156,14 +180,30 @@ pub fn append_durable(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn lock_directory(path: &Path) -> Result<File> {
+    directory_lock(path, libc::LOCK_EX)
+}
+
+pub(crate) fn lock_directory_shared(path: &Path) -> Result<File> {
+    directory_lock(path, libc::LOCK_SH)
+}
+
+fn directory_lock(path: &Path, kind: libc::c_int) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(path)?;
-    exclusive(file)
+    flock(file, kind)
 }
 
 pub(crate) fn lock(path: &Path) -> Result<File> {
+    lock_file(path, libc::LOCK_EX)
+}
+
+pub(crate) fn lock_shared(path: &Path) -> Result<File> {
+    lock_file(path, libc::LOCK_SH)
+}
+
+fn lock_file(path: &Path, kind: libc::c_int) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -175,13 +215,13 @@ pub(crate) fn lock(path: &Path) -> Result<File> {
     if !file.metadata()?.is_file() {
         return Err(Error::security("unsafe_path"));
     }
-    exclusive(file)
+    flock(file, kind)
 }
 
-fn exclusive(file: File) -> Result<File> {
+fn flock(file: File, kind: libc::c_int) -> Result<File> {
     loop {
         // The descriptor remains owned by File until the caller releases the lock.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        if unsafe { libc::flock(file.as_raw_fd(), kind) } == 0 {
             return Ok(file);
         }
         let error = std::io::Error::last_os_error();

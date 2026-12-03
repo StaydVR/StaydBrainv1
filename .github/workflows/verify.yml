@@ -29,6 +29,7 @@ jobs:
           ln -s "$(command -v python-zig)" build/zig-bin/zig
           export PATH="$PWD/build/zig-bin:$PATH"
           cargo zigbuild --locked --release --target x86_64-unknown-linux-musl -p staydbrain-cli
+          cargo zigbuild --locked --release --target x86_64-unknown-linux-musl -p staydbrain-core --example oracle_driver
           binary=build/rust/x86_64-unknown-linux-musl/release/staydbrain
           file "$binary"
           readelf -h "$binary" | grep 'X86-64'

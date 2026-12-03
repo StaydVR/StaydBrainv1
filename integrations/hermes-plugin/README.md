@@ -116,7 +116,9 @@ directory. In the existing `agent_brain` configuration, set `backend` to `rust`,
 to the lowercase SHA-256 digest obtained from your trusted build. Reinstall
 the plugin to copy the subprocess client into Hermes.
 
-The plugin checks the pin before each invocation. Requests use a bounded
+The plugin checks the pin while copying the executable into a private temporary
+directory and runs those verified bytes. The temporary filesystem must allow
+execution. Requests use a bounded
 stdin JSON line, with a read-only session for recall and a separate write
 session for approved captures. Approved captures retain direct-user provenance
 and pending-review status.

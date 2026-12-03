@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import functools
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -18,6 +20,7 @@ from unittest.mock import patch
 
 import test_agent_brain as engine
 import test_retrieval as retrieval
+from agent_brain import Brain as OracleBrain
 from agent_brain.config import Config
 from agent_brain.util import sha256, utc_now
 
@@ -70,6 +73,8 @@ class NativeBrain:
         return json.loads(result.stdout)
 
     def remember(self, title, content, *, page_id=None, page_type="note", tags=()):
+        if page_id is not None and page_id != OracleBrain.slug(title):
+            raise engine.ValidationError("native fixture page_id must match slug(title)")
         return self.call("remember", "--type", page_type,
                          *(arg for tag in tags for arg in ("--tag", tag)), "--", title, content)
 
@@ -258,13 +263,16 @@ class NativeInterop(unittest.TestCase):
             package.writestr("brain/pages/another.md", duplicate_identity)
         with self.assertRaisesRegex(engine.ValidationError, "duplicate document"):
             self.native.import_archive(package_path)
-        with zipfile.ZipFile(package_path, "w") as package:
-            info = zipfile.ZipInfo("brain/pages/symlink.md")
-            info.create_system = 3
-            info.external_attr = (stat.S_IFLNK | 0o700) << 16
-            package.writestr(info, "portable.md")
-        with self.assertRaisesRegex(engine.SecurityError, "archive_unsafe_file_type"):
-            self.native.import_archive(package_path)
+        for host in (0, 3):
+            with zipfile.ZipFile(package_path, "w") as package:
+                info = zipfile.ZipInfo("brain/pages/symlink.md")
+                info.create_system = host
+                info.external_attr = (stat.S_IFLNK | 0o700) << 16
+                package.writestr(info, "portable.md")
+            with self.assertRaisesRegex(engine.SecurityError, "archive_unsafe_file_type"):
+                self.oracle.import_archive(package_path)
+            with self.assertRaisesRegex(engine.SecurityError, "archive_unsafe_file_type"):
+                self.native.import_archive(package_path)
         configuration = self.native.control / "config.toml"
         configuration.write_text(
             "version = 1\nmax_ingest_bytes = 128\nmax_archive_files = 2\nmax_archive_bytes = 256\n")
@@ -380,3 +388,92 @@ class NativeInterop(unittest.TestCase):
         )
         native = run(["--root", self.native.root, "serve"], input=data)
         self.assertEqual((native.returncode, native.stderr, native.stdout), (0, "", python.stdout))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires a filesystem accepting non-UTF-8 names")
+    def test_cli_non_utf8_rebuild_keeps_sibling_sidecars(self):
+        raw = Path(os.fsdecode(os.fsencode(self.root) + b"/vault-\xff"))
+        sibling = self.root / "vault-�"
+        oracle = OracleBrain.init(raw)
+        oracle.remember("Non-UTF8 Vault Note", "Synthetic vault fixture.")
+        sibling_brain = NativeBrain.init(sibling)
+        for suffix in ("-wal", "-shm", "-journal", ".new-shm"):
+            Path(str(sibling_brain.db_path) + suffix).write_bytes(b"sibling sentinel")
+        self.assertEqual(NativeBrain(raw).rebuild()["indexed"], 2)
+        for suffix in ("-wal", "-shm", "-journal", ".new-shm"):
+            self.assertEqual(Path(str(sibling_brain.db_path) + suffix).read_bytes(), b"sibling sentinel")
+
+    def test_archive_order_uses_posix_relative_strings(self):
+        self.native.remember("A B", "First synthetic page.")
+        nested = self.native.remember("C", "Second synthetic page.")
+        pages = self.native.brain_dir / "pages"
+        (pages / "a").mkdir()
+        (self.native.brain_dir / nested["path"]).rename(pages / "a/c.md")
+        archives = [self.root / "python-order.zip", self.root / "rust-order.zip"]
+        OracleBrain(self.native.root).export_archive(archives[0])
+        self.native.call("export", archives[1])
+        with zipfile.ZipFile(archives[0]) as left, zipfile.ZipFile(archives[1]) as right:
+            self.assertEqual(left.namelist(), right.namelist())
+            self.assertLess(right.namelist().index("brain/pages/a-b.md"),
+                            right.namelist().index("brain/pages/a/c.md"))
+
+    def test_native_fixture_rejects_mismatched_page_id(self):
+        with self.assertRaisesRegex(engine.ValidationError, "page_id"):
+            self.native.remember("Fixture title", "Synthetic text.", page_id="other-fixture")
+
+    def test_shared_reduced_precision_front_matter(self):
+        path = Path(__file__).resolve().parents[1] / "fixtures/reduced-iso-time.md"
+        data = path.read_bytes()
+        parsed = engine.parse(data.decode())
+        target = self.native.brain_dir / "pages/reduced-iso-time.md"
+        target.write_bytes(data)
+        self.native.sync()
+        self.assertEqual(self.native.entity("reduced-iso-time")["updated"], parsed.meta["updated"])
+
+    def test_native_dream_lock_is_visible_to_python(self):
+        lock = self.native.control / "dream.lock"
+        fd = os.open(self.native.control, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with subprocess.Popen([BINARY, "--root", str(self.native.root), "dream", "--dry-run"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                try:
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        if lock.exists() and lock.stat().st_size:
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(int(lock.read_text()), process.pid)
+                    with self.assertRaisesRegex(Exception, "already running"):
+                        with engine.DreamLock(lock):
+                            self.fail("Python acquired Rust's PID lock")
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    _, stderr = process.communicate(timeout=10)
+                self.assertEqual((process.returncode, stderr), (0, ""))
+        finally:
+            os.close(fd)
+        self.assertFalse(lock.exists())
+
+    def test_doctor_waits_for_audit_flock_before_validating_head(self):
+        from agent_brain.audit import append
+
+        self.native.remember("Audit sample", "Synthetic audit evidence.")
+        control = self.native.control
+        head = control / "state/audit-head.json"
+        old_head = head.read_bytes()
+        append(control, at=utc_now(), action="fixture", object_hash="digest", detail={})
+        committed_head = head.read_bytes()
+        with (control / "audit.lock").open("rb") as advisory:
+            fcntl.flock(advisory, fcntl.LOCK_EX)
+            head.write_bytes(old_head)
+            with subprocess.Popen([BINARY, "--root", str(self.native.root), "doctor"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        process.wait(timeout=0.15)
+                    head.write_bytes(committed_head)
+                finally:
+                    fcntl.flock(advisory, fcntl.LOCK_UN)
+                    stdout, stderr = process.communicate(timeout=10)
+                self.assertEqual((process.returncode, stderr), (0, ""))
+                self.assertEqual(json.loads(stdout)["checks"]["audit_chain"], 2)

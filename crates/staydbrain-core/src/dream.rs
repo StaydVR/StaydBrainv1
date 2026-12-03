@@ -2,25 +2,35 @@ use crate::{
     Brain, Error, REPORT_NAMESPACE, Result, fs, markdown, retrieval,
     wire::{self, Profile},
 };
-use chrono::{Days, NaiveDate};
+use jiff::{
+    ToSpan,
+    civil::Date,
+    tz::{Offset, TimeZone},
+};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
 pub struct DreamLock {
     path: PathBuf,
+    device: u64,
+    inode: u64,
 }
 
 impl DreamLock {
     pub fn acquire(path: &Path) -> Result<Self> {
         let error = |message| Error::new("AgentBrainError", message);
+        // This inode persists across PID-file generations.
+        let guard_path = fs::suffixed(path, ".flock");
+        fs::reject_symlink_chain(&guard_path, fs::parent(path)?)?;
+        let _guard = fs::lock(&guard_path)?;
         for _ in 0..2 {
             if path.is_symlink() {
                 return Err(error("unsafe dream lock"));
@@ -33,18 +43,36 @@ impl DreamLock {
                 .open(path)
             {
                 Ok(mut file) => {
-                    let lock = Self {
-                        path: path.to_owned(),
+                    let created = (|| -> Result<_> {
+                        write!(file, "{}", std::process::id())?;
+                        file.sync_all()?;
+                        fs::sync_dir(fs::parent(path)?)?;
+                        Ok(file.metadata()?)
+                    })();
+                    return match created {
+                        Ok(metadata) => Ok(Self {
+                            path: path.to_owned(),
+                            device: metadata.dev(),
+                            inode: metadata.ino(),
+                        }),
+                        Err(error) => {
+                            let _ = fs::unlink(path);
+                            let _ = fs::parent(path).and_then(fs::sync_dir);
+                            Err(error)
+                        }
                     };
-                    write!(file, "{}", std::process::id())?;
-                    file.sync_all()?;
-                    fs::sync_dir(fs::parent(path)?)?;
-                    return Ok(lock);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let pid = fs::read_text(path)
+                    let mut old = fs::open_read(path)?;
+                    let mut text = String::new();
+                    (&mut old)
+                        .take(32)
+                        .read_to_string(&mut text)
+                        .map_err(|_| error("dream cycle lock is invalid or active"))?;
+                    let pid = text
+                        .trim()
+                        .parse::<libc::pid_t>()
                         .ok()
-                        .and_then(|v| v.trim().parse::<libc::pid_t>().ok())
                         .filter(|v| *v > 0)
                         .ok_or_else(|| error("dream cycle lock is invalid or active"))?;
                     // Signal zero tests whether the recorded process exists.
@@ -54,10 +82,16 @@ impl DreamLock {
                     if std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
                         return Err(error("dream cycle lock is invalid or active"));
                     }
-                    if !path.is_file() || path.is_symlink() {
-                        return Err(error("unsafe dream lock"));
+                    let current = match std::fs::symlink_metadata(path) {
+                        Ok(current) => current,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error.into()),
+                    };
+                    let checked = old.metadata()?;
+                    if (checked.dev(), checked.ino()) != (current.dev(), current.ino()) {
+                        continue;
                     }
-                    std::fs::remove_file(path)?;
+                    fs::unlink(path)?;
                     fs::sync_dir(fs::parent(path)?)?;
                 }
                 Err(e) => return Err(e.into()),
@@ -69,13 +103,19 @@ impl DreamLock {
 
 impl Drop for DreamLock {
     fn drop(&mut self) {
-        if std::fs::remove_file(&self.path).is_ok() {
+        let Ok(_guard) = fs::lock(&fs::suffixed(&self.path, ".flock")) else {
+            return;
+        };
+        if std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == (self.device, self.inode))
+            && fs::unlink(&self.path).is_ok()
+        {
             let _ = fs::parent(&self.path).and_then(fs::sync_dir);
         }
     }
 }
 
-pub(crate) fn analyze(brain: &Brain, day: NaiveDate) -> Result<Value> {
+pub(crate) fn analyze(brain: &Brain, day: Date) -> Result<Value> {
     let parsed = brain.parsed()?;
     let documents: Vec<_> = parsed
         .iter()
@@ -93,10 +133,9 @@ pub(crate) fn analyze(brain: &Brain, day: NaiveDate) -> Result<Value> {
     let mut normalized: BTreeMap<_, Vec<_>> = BTreeMap::new();
     let mut facts: BTreeMap<_, Vec<_>> = BTreeMap::new();
     let cutoff = day
-        .checked_sub_days(Days::new(brain.config()?.stale_after_days as u64))
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|dt| dt.and_utc())
-        .ok_or_else(|| Error::validation("invalid maintenance day"))?;
+        .checked_sub(brain.config()?.stale_after_days.days())
+        .and_then(|day| Offset::UTC.to_timestamp(day.at(0, 0, 0, 0)))
+        .map_err(|_| Error::validation("invalid maintenance day"))?;
     let mut stale = Vec::new();
     for p in &documents {
         let id = p.doc.field("id");
@@ -163,7 +202,7 @@ pub(crate) fn analyze(brain: &Brain, day: NaiveDate) -> Result<Value> {
     )
 }
 
-fn report(result: &Value, day: NaiveDate) -> Result<String> {
+fn report(result: &Value, day: Date) -> Result<String> {
     let mut body = String::from(
         "# Daily synthesis\n\nFindings are proposals for human review. This report never edits ordinary memories.\n\n",
     );
@@ -197,7 +236,7 @@ pub fn run_dream(brain: &Brain, dry_run: bool) -> Result<Value> {
     let _lock = DreamLock::acquire(&brain.control.join("dream.lock"))?;
     let _writer = brain.writer_lock()?;
     let started = brain.stamp();
-    let day = brain.now().date_naive();
+    let day = TimeZone::UTC.to_datetime(brain.now()).date();
     if dry_run {
         let mut state = analyze(brain, day)?;
         state["dry_run"] = json!(true);
@@ -239,7 +278,7 @@ pub fn run_dream(brain: &Brain, dry_run: bool) -> Result<Value> {
     result
 }
 
-fn finish_dream(brain: &Brain, day: NaiveDate, id: i64) -> Result<Value> {
+fn finish_dream(brain: &Brain, day: Date, id: i64) -> Result<Value> {
     let mut result = analyze(brain, day)?;
     result["dry_run"] = json!(false);
     let data = report(&result, day)?;
