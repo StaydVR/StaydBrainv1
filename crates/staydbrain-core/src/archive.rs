@@ -3,11 +3,11 @@ use chrono::{Datelike, Timelike};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Write},
     path::Path,
 };
 use walkdir::WalkDir;
-use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+use zip::{ZipReadOptions, ZipWriter, unstable::read::ZipIterable, write::SimpleFileOptions};
 
 impl Brain {
     pub fn export_archive(&self, destination: &Path) -> Result<Value> {
@@ -71,24 +71,23 @@ impl Brain {
             return Err(Error::security("unsafe_archive"));
         }
         let config = self.config()?;
-        let mut source = fs::open_read(archive_path)?;
-        let count = member_count(&mut source)?;
-        if count > config.max_archive_files as u64 {
+        // The iterable reader bounds work up front and preserves duplicate names.
+        let mut archive = ZipIterable::try_new(fs::open_read(archive_path)?, Default::default())
+            .map_err(zip_error)?
+            .enforce_header_consistency(true);
+        if archive.len() > config.max_archive_files {
             return Err(Error::security("archive_file_count_exceeded"));
-        }
-        let mut archive = ZipArchive::new(source).map_err(zip_error)?;
-        // The ZIP reader indexes by name and collapses duplicate entries.
-        if archive.len() as u64 != count {
-            return Err(Error::security("archive_duplicate_path"));
         }
         let mut staged = Vec::new();
         let mut names = HashSet::new();
         let mut total = 0u64;
         let mut count = 0;
-        for i in 0..archive.len() {
-            let file = archive.by_index_raw(i).map_err(zip_error)?;
-            let relative = fs::safe_relative(file.name().trim_end_matches('/'))?;
-            if !names.insert(file.name().to_owned()) {
+        let files = archive.files().map_err(zip_error)?;
+        while let Some(file) = files.next() {
+            let file = file.map_err(zip_error)?;
+            let name = file.name().map_err(zip_error)?;
+            let relative = fs::safe_relative(name.trim_end_matches('/'))?;
+            if !names.insert(name.into_owned()) {
                 return Err(Error::security("archive_duplicate_path"));
             }
             if !matches!(
@@ -120,8 +119,9 @@ impl Brain {
             {
                 continue;
             }
-            drop(file);
-            let mut file = archive.by_index(i).map_err(zip_error)?;
+            let mut file = file
+                .with_reader(files.reader_mut(), ZipReadOptions::default())
+                .map_err(zip_error)?;
             let mut data = Vec::new();
             (&mut file)
                 .take(size + 1)
@@ -193,41 +193,4 @@ fn zip_error(error: zip::result::ZipError) -> Error {
     } else {
         Error::validation("invalid archive")
     }
-}
-
-// Read the declared member count before passing the archive to the ZIP parser,
-// which otherwise allocates from that count and silently coalesces duplicate names.
-fn member_count(source: &mut std::fs::File) -> Result<u64> {
-    let invalid = || Error::validation("invalid archive");
-    let length = source.metadata()?.len();
-    let tail_size = length.min(65_535 + 22 + 20) as usize;
-    source.seek(SeekFrom::End(-(tail_size as i64)))?;
-    let mut tail = vec![0; tail_size];
-    source.read_exact(&mut tail)?;
-    let end = tail
-        .windows(4)
-        .enumerate()
-        .rfind(|(i, bytes)| {
-            *bytes == b"PK\x05\x06"
-                && i + 22 <= tail.len()
-                && i + 22 + u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize <= tail.len()
-        })
-        .map(|(i, _)| i)
-        .ok_or_else(invalid)?;
-    let count = u16::from_le_bytes([tail[end + 10], tail[end + 11]]);
-    if end >= 20 && &tail[end - 20..end - 16] == b"PK\x06\x07" {
-        let offset = u64::from_le_bytes(tail[end - 12..end - 4].try_into().unwrap());
-        let end_offset = length - tail_size as u64 + end as u64;
-        if offset > end_offset.saturating_sub(76) {
-            return Err(invalid());
-        }
-        source.seek(SeekFrom::Start(offset))?;
-        let mut record = [0; 56];
-        source.read_exact(&mut record).map_err(|_| invalid())?;
-        if &record[..4] != b"PK\x06\x06" {
-            return Err(invalid());
-        }
-        return Ok(u64::from_le_bytes(record[32..40].try_into().unwrap()));
-    }
-    Ok(u64::from(count))
 }

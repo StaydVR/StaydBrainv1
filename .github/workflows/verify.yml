@@ -48,7 +48,7 @@ jobs:
             --workdir /work --env TMPDIR=/opt/data --env PYTHONDONTWRITEBYTECODE=1 \
             --env PYTHONPATH=/work/src:/work/tests \
             --env STAYDBRAIN_TEST_BINARY=/work/build/rust/x86_64-unknown-linux-musl/release/staydbrain \
-            python:3.12-bookworm sh -ec '
+            python:3.12-bookworm@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6 sh -ec '
               python scripts/rust_differential.py "$STAYDBRAIN_TEST_BINARY"
               python -m unittest discover -s tests/native -v
             '

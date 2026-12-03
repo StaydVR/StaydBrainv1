@@ -14,7 +14,7 @@ pub(crate) fn rows<P: rusqlite::Params>(
     args: P,
 ) -> Result<Vec<Value>> {
     let mut stmt = conn.prepare(sql)?;
-    let names: Vec<_> = stmt.column_names().into_iter().map(str::to_owned).collect();
+    let names: Vec<_> = stmt.column_names().map(str::to_owned).collect();
     let values = stmt.query_map(args, |row| row_json(row, &names))?;
     Ok(values.collect::<rusqlite::Result<_>>()?)
 }
