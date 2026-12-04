@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import uuid
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
@@ -11,46 +12,81 @@ from pathlib import Path
 from typing import Any
 
 from .brain import Brain, REPORT_NAMESPACE
-from .db import connect
+from .db import connection
 from .errors import AgentBrainError
 from .markdown import links, facts, render
-from .util import atomic_write, fsync_directory, reject_symlink_chain, sha256, utc_now
+from .util import atomic_write, exclusive_file_lock, fsync_directory, reject_symlink_chain, sha256, utc_now
 
 
 class DreamLock:
     def __init__(self, path: Path):
         self.path = path
+        self.guard = path.with_name(path.name + ".flock")
         self.fd: int | None = None
 
-    def __enter__(self) -> "DreamLock":
-        if self.path.is_symlink():
-            raise AgentBrainError("unsafe dream lock")
+    def _unlink_if_owned(self, owner: os.stat_result) -> None:
         try:
-            self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            os.write(self.fd, str(os.getpid()).encode()); os.fsync(self.fd); fsync_directory(self.path.parent)
-        except FileExistsError as exc:
-            try:
-                pid = int(self.path.read_text(encoding="ascii"))
-                if pid < 1:
-                    raise ValueError
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                if self.path.is_file() and not self.path.is_symlink():
-                    self.path.unlink(); fsync_directory(self.path.parent)
-                    return self.__enter__()
-                raise AgentBrainError("unsafe dream lock") from exc
-            except (OSError, ValueError):
-                raise AgentBrainError("dream cycle lock is invalid or active") from exc
-            raise AgentBrainError("dream cycle is already running") from exc
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        if self.fd is not None:
-            os.close(self.fd)
-        try:
-            self.path.unlink(); fsync_directory(self.path.parent)
+            current = self.path.lstat()
+            if (current.st_dev, current.st_ino) == (owner.st_dev, owner.st_ino):
+                self.path.unlink()
+                fsync_directory(self.path.parent)
         except FileNotFoundError:
             pass
+
+    def _check_existing(self) -> None:
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as handle:
+                owner = os.fstat(handle.fileno())
+                if not stat.S_ISREG(owner.st_mode):
+                    raise ValueError
+                pid = int(handle.read(32).decode("ascii"))
+                if pid < 1:
+                    raise ValueError
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    self._unlink_if_owned(owner)
+                    return
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, OverflowError) as exc:
+            raise AgentBrainError("dream cycle lock is invalid or active") from exc
+        raise AgentBrainError("dream cycle is already running")
+
+    def __enter__(self) -> "DreamLock":
+        with exclusive_file_lock(self.guard):
+            for _ in range(2):
+                if self.path.is_symlink():
+                    raise AgentBrainError("unsafe dream lock")
+                try:
+                    fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                except FileExistsError:
+                    self._check_existing()
+                    continue
+                try:
+                    os.write(fd, str(os.getpid()).encode())
+                    os.fsync(fd)
+                    fsync_directory(self.path.parent)
+                except BaseException:
+                    try:
+                        self._unlink_if_owned(os.fstat(fd))
+                    finally:
+                        os.close(fd)
+                    raise
+                self.fd = fd
+                return self
+        raise AgentBrainError("dream cycle lock is invalid or active")
+
+    def __exit__(self, *_: object) -> None:
+        if self.fd is None:
+            return
+        try:
+            with exclusive_file_lock(self.guard):
+                self._unlink_if_owned(os.fstat(self.fd))
+        finally:
+            os.close(self.fd)
+            self.fd = None
 
 
 def _normalize(text: str) -> str:
@@ -124,7 +160,7 @@ def run_dream(brain: Brain, *, dry_run: bool = False) -> dict[str, Any]:
                 brain.sync()
             except sqlite3.DatabaseError:
                 brain.rebuild()
-            with connect(brain.db_path) as conn:
+            with connection(brain.db_path) as conn:
                 conn.execute("UPDATE runs SET finished=?,status='interrupted',summary=? WHERE kind='dream' AND status='running'",
                              (started, json.dumps({"error_type": "InterruptedRun"})))
                 cursor = conn.execute("INSERT INTO runs(kind,started,status,dry_run,summary) VALUES(?,?,?,?,?)",
@@ -141,7 +177,7 @@ def run_dream(brain: Brain, *, dry_run: bool = False) -> dict[str, Any]:
             if not report_path.exists() or report_path.read_bytes() != report:
                 atomic_write(report_path, report)
             brain.sync()
-            with connect(brain.db_path) as conn:
+            with connection(brain.db_path) as conn:
                 integrity = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
                 backup_tmp = brain.control / "backups" / f"index-{day}.sqlite3.new"
                 backup_final = brain.control / "backups" / f"index-{day}.sqlite3"
@@ -159,14 +195,14 @@ def run_dream(brain: Brain, *, dry_run: bool = False) -> dict[str, Any]:
                 os.replace(backup_tmp, backup_final); fsync_directory(backup_final.parent)
             result["integrity"] = integrity
             summary = json.dumps(result, sort_keys=True, separators=(",", ":"))
-            with connect(brain.db_path) as conn:
+            with connection(brain.db_path) as conn:
                 conn.execute("UPDATE runs SET finished=?,status='ok',summary=? WHERE id=?", (utc_now(), summary, run_id))
             brain._audit("dream", sha256(report), {"run_id": run_id, "report": f"brain/reports/dream-{day}.md"})
             return result
         except BaseException as exc:
             if run_id is not None:
                 try:
-                    with connect(brain.db_path) as conn:
+                    with connection(brain.db_path) as conn:
                         conn.execute("UPDATE runs SET finished=?,status='failed',summary=? WHERE id=?",
                                      (utc_now(), json.dumps({"error_type": type(exc).__name__}), run_id))
                 except sqlite3.DatabaseError:

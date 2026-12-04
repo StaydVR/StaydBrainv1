@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import contextmanager
+import time
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Iterator
 
@@ -108,17 +109,20 @@ def _limits(conn: sqlite3.Connection) -> None:
         conn.setlimit(category, value)
 
 
-def connect(path: Path, *, initialize: bool = True) -> sqlite3.Connection:
-    conn = sqlite3.connect(path, timeout=5.0)
+def connect(path: Path, *, initialize: bool = True, read_only: bool = False) -> sqlite3.Connection:
+    target = path.absolute().as_uri() + "?mode=ro" if read_only else path
+    conn = sqlite3.connect(target, uri=read_only, timeout=5.0)
     try:
-        path.chmod(0o600)
+        if not read_only:
+            path.chmod(0o600)
         conn.row_factory = sqlite3.Row
         _limits(conn)
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=FULL")
-        if initialize:
+        if not read_only:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=FULL")
+        if initialize and not read_only:
             conn.executescript(SCHEMA)
             _migrate(conn)
         try:
@@ -133,6 +137,13 @@ def connect(path: Path, *, initialize: bool = True) -> sqlite3.Connection:
 
 
 @contextmanager
+def connection(path: Path, *, initialize: bool = True, read_only: bool = False) -> Iterator[sqlite3.Connection]:
+    """Finish the transaction and release SQLite's file locks at scope exit."""
+    with closing(connect(path, initialize=initialize, read_only=read_only)) as conn, conn:
+        yield conn
+
+
+@contextmanager
 def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -142,3 +153,41 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         raise
     else:
         conn.commit()
+
+@contextmanager
+def retire_index(path: Path) -> Iterator[None]:
+    """Drain SQLite readers and hold the old generation until publication."""
+    if not path.exists():
+        yield
+        return
+
+    conn = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0.1, isolation_level=None)
+    try:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                conn.execute("PRAGMA synchronous=FULL")
+                mode, = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+                if mode == "delete":
+                    conn.execute("BEGIN EXCLUSIVE")
+                    mode, = conn.execute("PRAGMA journal_mode").fetchone()
+                    if mode == "delete":
+                        break
+            except sqlite3.DatabaseError as exc:
+                code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+                if code in (sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT):
+                    # The canonical Markdown can replace a corrupt index.
+                    conn.close()
+                    conn = None
+                    break
+                if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+            if conn.in_transaction:
+                conn.rollback()
+            if time.monotonic() >= deadline:
+                raise sqlite3.OperationalError("index is busy during rebuild")
+            time.sleep(0.02)
+        yield
+    finally:
+        if conn is not None:
+            conn.close()

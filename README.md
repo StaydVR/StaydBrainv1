@@ -688,3 +688,41 @@ CI (`.github/workflows/verify.yml`) runs `make verify` on Python 3.11 for every 
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
+
+## Native engine
+
+The Cargo workspace builds two native command names, `staydbrain` and
+`agent-brain`. Build with `cargo build --locked --release`. The executables
+are in `build/rust/release/` with the default Cargo configuration. Both
+use the existing vault and can reopen changes made by the Python CLI.
+The Python package and its `python -m staydbrain` and `python -m agent_brain`
+entry points remain available.
+
+`staydbrain-core` is the library for local integrations. Use `Brain::new`
+to open a vault and pass `RepairPolicy::Standalone` or
+`RepairPolicy::TagGated` to maintenance calls. Choose `TagGated` for a
+vault that follows the pinned wheel's rule requiring `maintenance-safe`
+on a repaired page and any proposed replacement link target. Integrations
+can declare a git dependency on this package and pin the engine commit
+in their Cargo manifest and lockfile.
+
+The native `serve` channel defaults to read-only. An explicit
+`--allow-write` enables both the existing `remember` request and
+`capture-pending-review`. The latter takes a JSON object with `title`,
+`content`, and optional string-array `tags`. It fixes the source to
+`direct_user_statement` and the status to `pending_review`. The
+[Hermes plugin setup](integrations/hermes-plugin/README.md) describes
+executable pinning and rollback.
+
+The native engine accepts offset-free ISO front matter, including hour-only
+times. It interprets these timestamps as UTC for freshness comparisons.
+Python accepts the same front matter and can reject a later comparison
+between a naive value and an aware cutoff. An explicit offset gives both
+engines the same comparison semantics.
+
+Run `make verify` with Python 3.11+ and the pinned Rust toolchain to run
+both suites, the synthetic benchmark, and cross-language checks. For the
+static Linux build, install the `x86_64-unknown-linux-musl` Rust target
+and use `cargo zigbuild --locked --release --target x86_64-unknown-linux-musl`.
+CI runs the Linux executable with disposable storage and networking
+disabled.
